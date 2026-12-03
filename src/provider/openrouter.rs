@@ -189,50 +189,40 @@ impl OpenRouterProvider {
 
         // Handle assistant messages with tool calls
         if msg.role == crate::types::Role::Assistant {
-            let text: String = msg
-                .content
-                .iter()
-                .filter_map(|b| match b {
-                    ContentBlock::Text { text } => Some(text.as_str()),
-                    ContentBlock::Thinking { text } => Some(text.as_str()),
-                    ContentBlock::EncryptedReasoning { .. }
-                    | ContentBlock::ToolUse { .. }
-                    | ContentBlock::ToolResult { .. } => None,
-                })
-                .collect::<Vec<_>>()
-                .join("");
+            let mut text = String::new();
+            let mut reasoning = String::new();
+            let mut tool_calls = Vec::new();
+            for block in &msg.content {
+                match block {
+                    ContentBlock::Text { text: part } => text.push_str(part),
+                    ContentBlock::Thinking { text: part } => reasoning.push_str(part),
+                    ContentBlock::ToolUse { id, name, input } => {
+                        tool_calls.push(serde_json::json!({
+                            "id": id.as_str(),
+                            "type": "function",
+                            "function": {
+                                "name": name.as_str(),
+                                "arguments": serde_json::to_string(input).unwrap_or_default()
+                            }
+                        }));
+                    }
+                    ContentBlock::EncryptedReasoning { .. } | ContentBlock::ToolResult { .. } => {}
+                }
+            }
 
-            let tool_calls: Vec<JsonValue> = msg
-                .content
-                .iter()
-                .filter_map(|b| match b {
-                    ContentBlock::ToolUse { id, name, input } => Some(serde_json::json!({
-                        "id": id.as_str(),
-                        "type": "function",
-                        "function": {
-                            "name": name.as_str(),
-                            "arguments": serde_json::to_string(input).unwrap_or_default()
-                        }
-                    })),
-                    ContentBlock::Text { .. }
-                    | ContentBlock::Thinking { .. }
-                    | ContentBlock::EncryptedReasoning { .. }
-                    | ContentBlock::ToolResult { .. } => None,
-                })
-                .collect();
+            if text.is_empty() && reasoning.is_empty() && tool_calls.is_empty() {
+                return None;
+            }
 
             let mut message = serde_json::json!({ "role": role });
             if !text.is_empty() {
                 message["content"] = JsonValue::String(text);
             }
+            if !reasoning.is_empty() {
+                message["reasoning"] = JsonValue::String(reasoning);
+            }
             if !tool_calls.is_empty() {
                 message["tool_calls"] = JsonValue::Array(tool_calls);
-            }
-            // An assistant message with neither content nor tool calls
-            // (every block dropped in serialization) is omitted: the
-            // API rejects it.
-            if message.get("content").is_none() && message.get("tool_calls").is_none() {
-                return None;
             }
             return Some(message);
         }
@@ -458,6 +448,22 @@ fn parse_openrouter_event(
 
         // Process delta
         if let Some(ref delta) = choice.delta {
+            if let Some(reasoning) = delta
+                .reasoning
+                .as_ref()
+                .filter(|text| !text.is_empty())
+                .or_else(|| {
+                    delta
+                        .reasoning_content
+                        .as_ref()
+                        .filter(|text| !text.is_empty())
+                })
+            {
+                events.push(StreamEvent::Delta(StreamDelta::ThinkingDelta {
+                    thinking: reasoning.clone(),
+                }));
+            }
+
             // Text content
             if let Some(ref content) = delta.content {
                 if !content.is_empty() {
@@ -558,15 +564,7 @@ struct ChunkChoice {
 
 #[derive(Debug, Deserialize)]
 struct DeltaData {
-    #[expect(
-        dead_code,
-        reason = "A24 wire skeleton; consumed by the reasoning parser fill"
-    )]
     reasoning: Option<String>,
-    #[expect(
-        dead_code,
-        reason = "A24 wire skeleton; consumed by the reasoning parser fill"
-    )]
     reasoning_content: Option<String>,
     content: Option<String>,
     tool_calls: Option<Vec<ToolCallDelta>>,
@@ -865,7 +863,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires OPENROUTER_API_KEY and a plaintext-reasoning OPENROUTER_MODEL; makes live requests"]
     async fn live_reasoning_retention_and_tool_replay() {
-        use futures::TryStreamExt as _;
+        use futures::StreamExt as _;
 
         let config = OpenRouterConfig::from_env().unwrap();
         let model = ModelId::new(config.model.as_str()).unwrap();
@@ -889,14 +887,19 @@ mod tests {
                 CancellationToken::new(),
                 tokio_util::task::TaskTracker::new(),
             );
-            let events: Vec<StreamEvent> = provider
+            let mut handle = provider
                 .complete_stream(request.clone(), ctx)
                 .await
-                .unwrap()
-                .into_stream()
-                .try_collect()
-                .await
                 .unwrap();
+            let mut events = Vec::new();
+            while let Some(event) = handle.next().await {
+                let event = event.unwrap();
+                let completed = matches!(event, StreamEvent::Completed { .. });
+                events.push(event);
+                if completed {
+                    break;
+                }
+            }
             assert!(
                 events
                     .iter()

@@ -4,6 +4,13 @@ Notable project changes are recorded here for humans and cold agents. This file
 is intentionally high level; implementation detail stays in ADRs, PRs, and
 commit history.
 
+## [0.2.1] - 2026-12-02
+
+- Fixed native OpenRouter plaintext reasoning capture and assistant replay.
+  Both `reasoning` and `reasoning_content` stream as `ThinkingDelta`.
+  Thinking stays separate from answer content across tool turns.
+- Structured `reasoning_details` replay remains unsupported.
+
 ## [0.2.0] - 2026-11-24
 
 - Added `OpenAiProvider::without_retries()` to disable SDK and HTTP-transport

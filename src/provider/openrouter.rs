@@ -558,6 +558,16 @@ struct ChunkChoice {
 
 #[derive(Debug, Deserialize)]
 struct DeltaData {
+    #[expect(
+        dead_code,
+        reason = "A24 wire skeleton; consumed by the reasoning parser fill"
+    )]
+    reasoning: Option<String>,
+    #[expect(
+        dead_code,
+        reason = "A24 wire skeleton; consumed by the reasoning parser fill"
+    )]
+    reasoning_content: Option<String>,
     content: Option<String>,
     tool_calls: Option<Vec<ToolCallDelta>>,
 }

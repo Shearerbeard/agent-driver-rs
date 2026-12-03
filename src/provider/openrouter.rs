@@ -594,6 +594,379 @@ struct UsageData {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{ApiKey, OpenRouterModel};
+    use crate::types::{CorrelationId, MaxTokens, Message, Role};
+    use serde_json::json;
+    use tokio_util::sync::CancellationToken;
+
+    fn fixture_provider() -> OpenRouterProvider {
+        OpenRouterProvider::new(OpenRouterConfig {
+            api_key: ApiKey::new("offline-fixture").unwrap(),
+            model: OpenRouterModel::Custom("test/model".to_owned()),
+            max_tokens: MaxTokens::default(),
+            temperature: None,
+            provider_preferences: None,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn reasoning_spelling_frames() {
+        for (delta, thinking) in [
+            (json!({"reasoning": "plan"}), Some("plan")),
+            (json!({"reasoning_content": "plan"}), Some("plan")),
+            (
+                json!({"reasoning": "native", "reasoning_content": "alias"}),
+                Some("native"),
+            ),
+            (
+                json!({"reasoning": "", "reasoning_content": "alias"}),
+                Some("alias"),
+            ),
+            (
+                json!({"reasoning": null, "reasoning_content": "alias"}),
+                Some("alias"),
+            ),
+            (
+                json!({"reasoning": "native", "reasoning_content": ""}),
+                Some("native"),
+            ),
+            (json!({"reasoning": "", "reasoning_content": ""}), None),
+            (json!({"reasoning": null, "reasoning_content": null}), None),
+            (json!({}), None),
+            (
+                json!({"reasoning_details": [{"type": "reasoning.text", "text": "detail"}]}),
+                None,
+            ),
+        ] {
+            let mut delta = delta;
+            delta["content"] = json!("answer");
+            let data = json!({"model": "test/model", "choices": [{"delta": delta}]}).to_string();
+            let mut state = StreamState {
+                started: true,
+                ..Default::default()
+            };
+            let events = parse_openrouter_event(&data, &mut state).unwrap().unwrap();
+            let mut expected = Vec::new();
+            if let Some(text) = thinking {
+                expected.push(StreamEvent::Delta(StreamDelta::ThinkingDelta {
+                    thinking: text.to_owned(),
+                }));
+            }
+            expected.push(StreamEvent::Delta(StreamDelta::TextDelta {
+                text: "answer".to_owned(),
+            }));
+            assert_eq!(format!("{events:?}"), format!("{expected:?}"), "{delta}");
+        }
+    }
+
+    #[test]
+    fn reasoning_only_first_frame_and_empty_followups() {
+        let mut state = StreamState::default();
+        let events = parse_openrouter_event(
+            r#"{"model":"test/model","choices":[{"delta":{"reasoning":"plan"}}]}"#,
+            &mut state,
+        )
+        .unwrap()
+        .unwrap();
+        let expected = vec![
+            StreamEvent::Started {
+                metadata: CompletionMetadata {
+                    model: Some(ModelId::new("test/model").unwrap()),
+                    ..Default::default()
+                },
+            },
+            StreamEvent::ContentBlockStart {
+                index: 0,
+                block_type: ContentBlockType::Text,
+            },
+            StreamEvent::Delta(StreamDelta::ThinkingDelta {
+                thinking: "plan".to_owned(),
+            }),
+        ];
+        assert_eq!(format!("{events:?}"), format!("{expected:?}"));
+        for delta in [
+            json!({}),
+            json!({"reasoning": null}),
+            json!({"reasoning": "", "reasoning_content": ""}),
+        ] {
+            let data = json!({"choices": [{"delta": delta}]}).to_string();
+            assert!(parse_openrouter_event(&data, &mut state).is_none());
+        }
+    }
+
+    #[test]
+    fn reasoning_replay_message_frames() {
+        let provider = fixture_provider();
+        let tool = ContentBlock::ToolUse {
+            id: ToolCallId::new("call_1"),
+            name: ToolName::new("lookup").unwrap(),
+            input: json!({}),
+        };
+        for (blocks, expected) in [
+            (
+                vec![ContentBlock::thinking("plan")],
+                Some(json!({"role":"assistant","reasoning":"plan"})),
+            ),
+            (
+                vec![
+                    ContentBlock::thinking("plan "),
+                    ContentBlock::text("answer"),
+                    ContentBlock::thinking("more"),
+                ],
+                Some(json!({"role":"assistant","content":"answer","reasoning":"plan more"})),
+            ),
+            (
+                vec![ContentBlock::thinking("plan"), tool.clone()],
+                Some(
+                    json!({"role":"assistant","reasoning":"plan","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}),
+                ),
+            ),
+            (
+                vec![
+                    ContentBlock::thinking("plan"),
+                    ContentBlock::text("answer"),
+                    tool,
+                ],
+                Some(
+                    json!({"role":"assistant","content":"answer","reasoning":"plan","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}),
+                ),
+            ),
+            (
+                vec![ContentBlock::thinking(""), ContentBlock::text("answer")],
+                Some(json!({"role":"assistant","content":"answer"})),
+            ),
+            (vec![ContentBlock::thinking("")], None),
+            (
+                vec![ContentBlock::EncryptedReasoning {
+                    id: "rs_1".to_owned(),
+                    encrypted: "opaque".to_owned(),
+                }],
+                None,
+            ),
+        ] {
+            assert_eq!(
+                provider.serialize_message(&Message::new(Role::Assistant, blocks)),
+                expected
+            );
+        }
+        for role in [Role::User, Role::System] {
+            assert_eq!(
+                provider.serialize_message(&Message::new(
+                    role,
+                    vec![
+                        ContentBlock::thinking("private"),
+                        ContentBlock::text("visible")
+                    ]
+                )),
+                Some(json!({"role": role, "content": "visible"})),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reasoning_collection_and_tool_replay_frame() {
+        let mut state = StreamState::default();
+        let mut events = Vec::new();
+        for data in [
+            r#"{"model":"test/model","choices":[{"delta":{"reasoning":"plan "}}]}"#,
+            r#"{"model":"test/model","choices":[{"delta":{"reasoning_content":"more","content":"answer","tool_calls":[{"index":0,"id":"call_1","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":12,"completion_tokens":8}}"#,
+        ] {
+            events.extend(parse_openrouter_event(data, &mut state).unwrap().unwrap());
+        }
+        let expected = vec![
+            StreamEvent::Started {
+                metadata: CompletionMetadata {
+                    model: Some(ModelId::new("test/model").unwrap()),
+                    ..Default::default()
+                },
+            },
+            StreamEvent::ContentBlockStart {
+                index: 0,
+                block_type: ContentBlockType::Text,
+            },
+            StreamEvent::Delta(StreamDelta::ThinkingDelta {
+                thinking: "plan ".to_owned(),
+            }),
+            StreamEvent::Delta(StreamDelta::ThinkingDelta {
+                thinking: "more".to_owned(),
+            }),
+            StreamEvent::Delta(StreamDelta::TextDelta {
+                text: "answer".to_owned(),
+            }),
+            StreamEvent::ContentBlockStart {
+                index: 0,
+                block_type: ContentBlockType::ToolUse,
+            },
+            StreamEvent::Delta(StreamDelta::ToolUseStart {
+                id: ToolCallId::new("call_1"),
+                name: ToolName::new("lookup").unwrap(),
+            }),
+            StreamEvent::Delta(StreamDelta::ToolInputDelta {
+                id: ToolCallId::new("call_1"),
+                partial_json: "{}".to_owned(),
+            }),
+        ];
+        assert_eq!(format!("{events:?}"), format!("{expected:?}"));
+        events.push(StreamEvent::Completed {
+            metadata: CompletionMetadata {
+                model: state.model,
+                stop_reason: state.stop_reason,
+                usage: state.usage,
+            },
+        });
+        let response = StreamHandle::new(
+            Box::pin(futures::stream::iter(events.into_iter().map(Ok))),
+            CancellationToken::new(),
+            CorrelationId::generate(),
+        )
+        .collect()
+        .await
+        .unwrap();
+        assert_eq!(
+            response.content,
+            vec![
+                ContentBlock::text("answer"),
+                ContentBlock::thinking("plan more"),
+                ContentBlock::ToolUse {
+                    id: ToolCallId::new("call_1"),
+                    name: ToolName::new("lookup").unwrap(),
+                    input: json!({})
+                },
+            ]
+        );
+        assert_eq!(response.metadata.stop_reason, Some(StopReason::ToolUse));
+        let usage = response.metadata.usage.unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (12, 8));
+        let request = CompletionRequest::new(
+            ModelId::new("test/model").unwrap(),
+            vec![
+                Message::user("question"),
+                Message::new(Role::Assistant, response.content),
+                Message::tool_result(ToolCallId::new("call_1"), "result", false),
+            ],
+        )
+        .with_config(super::super::CompletionConfig::new(
+            MaxTokens::new(64).unwrap(),
+        ));
+        assert_eq!(
+            fixture_provider().build_request_body(&request),
+            json!({
+                "model":"test/model","max_tokens":64,"stream":true,
+                "messages":[
+                    {"role":"user","content":"question"},
+                    {"role":"assistant","reasoning":"plan more","content":"answer","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},
+                    {"role":"tool","tool_call_id":"call_1","content":"result"}
+                ]
+            })
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires OPENROUTER_API_KEY and a plaintext-reasoning OPENROUTER_MODEL; makes live requests"]
+    async fn live_reasoning_retention_and_tool_replay() {
+        use futures::TryStreamExt as _;
+
+        let config = OpenRouterConfig::from_env().unwrap();
+        let model = ModelId::new(config.model.as_str()).unwrap();
+        let completion_config = super::super::CompletionConfig {
+            max_tokens: config.max_tokens,
+            temperature: config.temperature,
+            stop_sequences: vec![],
+        };
+        let provider = OpenRouterProvider::new(config).unwrap();
+        let tool = crate::tool::ToolDefinition::simple(
+            ToolName::new("lookup_secret").unwrap(),
+            "Return the secret value. Takes no arguments.",
+        );
+        let mut request = CompletionRequest::new(model, vec![Message::user(
+            "Call lookup_secret to obtain the secret value. After the tool returns, reply with its exact value. Do not invent the value.",
+        )]).with_config(completion_config).with_tools(vec![tool]);
+        let secret = format!("fixture-{}", CorrelationId::generate());
+        for turn in 0..2 {
+            let ctx = ProviderContext::new(
+                CorrelationId::generate(),
+                CancellationToken::new(),
+                tokio_util::task::TaskTracker::new(),
+            );
+            let events: Vec<StreamEvent> = provider
+                .complete_stream(request.clone(), ctx)
+                .await
+                .unwrap()
+                .into_stream()
+                .try_collect()
+                .await
+                .unwrap();
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, StreamEvent::Completed { .. })),
+                "live stream must complete"
+            );
+            let thinking: String = events
+                .iter()
+                .filter_map(|e| {
+                    if let StreamEvent::Delta(StreamDelta::ThinkingDelta { thinking }) = e {
+                        Some(thinking.as_str())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            assert!(
+                !thinking.is_empty(),
+                "live model must expose plaintext reasoning on each turn"
+            );
+            let response = StreamHandle::new(
+                Box::pin(futures::stream::iter(events.into_iter().map(Ok))),
+                CancellationToken::new(),
+                CorrelationId::generate(),
+            )
+            .collect()
+            .await
+            .unwrap();
+            assert!(
+                response.thinking() == thinking,
+                "collector must retain every reasoning byte"
+            );
+            let answer = response.text();
+            let assistant = Message::new(Role::Assistant, response.content);
+            let wire = provider.serialize_message(&assistant).unwrap();
+            assert!(
+                wire["reasoning"] == thinking,
+                "assistant replay must retain every reasoning byte"
+            );
+            assert!(
+                wire.get("content")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    == answer,
+                "answer content must exclude reasoning"
+            );
+            if turn == 0 {
+                let tools = assistant.tool_uses();
+                assert_eq!(
+                    tools.len(),
+                    1,
+                    "live model must call the requested tool once"
+                );
+                let (id, name, _) = tools[0];
+                assert_eq!(name.as_str(), "lookup_secret");
+                let result = Message::tool_result(id.clone(), &secret, false);
+                request.messages.extend([assistant, result]);
+            } else {
+                assert_eq!(response.metadata.stop_reason, Some(StopReason::EndTurn));
+                assert!(
+                    assistant.tool_uses().is_empty(),
+                    "continuation must finish without another tool call"
+                );
+                assert!(
+                    answer.contains(&secret),
+                    "answer must use the actual tool result"
+                );
+            }
+        }
+    }
 
     #[test]
     fn parse_text_chunk() {

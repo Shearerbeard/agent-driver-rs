@@ -97,6 +97,8 @@ impl OpenAiProvider {
                         .filter_map(|b| match b {
                             ContentBlock::Text { text } => Some(text.as_str()),
                             ContentBlock::Thinking { .. }
+                            | ContentBlock::SignedThinking { .. }
+                            | ContentBlock::RedactedThinking { .. }
                             | ContentBlock::EncryptedReasoning { .. }
                             | ContentBlock::ToolUse { .. }
                             | ContentBlock::ToolResult { .. } => None,
@@ -124,7 +126,11 @@ impl OpenAiProvider {
                         .filter_map(|b| match b {
                             ContentBlock::Text { text } => Some(text.as_str()),
                             ContentBlock::Thinking { text } => Some(text.as_str()),
-                            ContentBlock::EncryptedReasoning { .. }
+                            // Chat has no signed-reasoning wire form; the text
+                            // keeps its existing flattening behavior.
+                            ContentBlock::SignedThinking { text, .. } => Some(text.as_str()),
+                            ContentBlock::RedactedThinking { .. }
+                            | ContentBlock::EncryptedReasoning { .. }
                             | ContentBlock::ToolUse { .. }
                             | ContentBlock::ToolResult { .. } => None,
                         })
@@ -141,6 +147,8 @@ impl OpenAiProvider {
                             }
                             ContentBlock::Text { .. }
                             | ContentBlock::Thinking { .. }
+                            | ContentBlock::SignedThinking { .. }
+                            | ContentBlock::RedactedThinking { .. }
                             | ContentBlock::EncryptedReasoning { .. }
                             | ContentBlock::ToolResult { .. } => None,
                         })
@@ -249,6 +257,8 @@ impl OpenAiProvider {
                             .filter_map(|b| match b {
                                 ContentBlock::Text { text } => Some(text.as_str()),
                                 ContentBlock::Thinking { .. }
+                                | ContentBlock::SignedThinking { .. }
+                                | ContentBlock::RedactedThinking { .. }
                                 | ContentBlock::EncryptedReasoning { .. }
                                 | ContentBlock::ToolUse { .. }
                                 | ContentBlock::ToolResult { .. } => None,

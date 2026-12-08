@@ -196,6 +196,7 @@ impl OpenRouterProvider {
                 match block {
                     ContentBlock::Text { text: part } => text.push_str(part),
                     ContentBlock::Thinking { text: part } => reasoning.push_str(part),
+                    ContentBlock::SignedThinking { text: part, .. } => reasoning.push_str(part),
                     ContentBlock::ToolUse { id, name, input } => {
                         tool_calls.push(serde_json::json!({
                             "id": id.as_str(),
@@ -206,7 +207,9 @@ impl OpenRouterProvider {
                             }
                         }));
                     }
-                    ContentBlock::EncryptedReasoning { .. } | ContentBlock::ToolResult { .. } => {}
+                    ContentBlock::EncryptedReasoning { .. }
+                    | ContentBlock::RedactedThinking { .. }
+                    | ContentBlock::ToolResult { .. } => {}
                 }
             }
 
@@ -234,6 +237,8 @@ impl OpenRouterProvider {
             .filter_map(|b| match b {
                 ContentBlock::Text { text } => Some(text.as_str()),
                 ContentBlock::Thinking { .. }
+                | ContentBlock::SignedThinking { .. }
+                | ContentBlock::RedactedThinking { .. }
                 | ContentBlock::EncryptedReasoning { .. }
                 | ContentBlock::ToolUse { .. }
                 | ContentBlock::ToolResult { .. } => None,

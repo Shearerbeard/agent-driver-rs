@@ -206,6 +206,15 @@ pub enum ContentBlock {
     /// Reasoning/thinking content (from extended thinking, o1, GPT-5.x)
     Thinking { text: String },
 
+    /// Reasoning text and the provider signature for the block (Anthropic
+    /// extended thinking). `text` may be empty.
+    SignedThinking { text: String, signature: String },
+
+    /// Opaque safety-flagged reasoning block (Anthropic redacted thinking).
+    /// Carries the provider's data verbatim so it can be replayed unchanged;
+    /// it has no human-readable text.
+    RedactedThinking { data: String },
+
     /// Replayable reasoning payload (OpenAI Responses API). Carries the
     /// reasoning item id and its encrypted content so multi-turn
     /// conversations can round-trip reasoning statelessly
@@ -246,6 +255,8 @@ impl ContentBlock {
         match self {
             Self::Text { text } => Some(text),
             Self::Thinking { .. }
+            | Self::SignedThinking { .. }
+            | Self::RedactedThinking { .. }
             | Self::EncryptedReasoning { .. }
             | Self::ToolUse { .. }
             | Self::ToolResult { .. } => None,
@@ -259,6 +270,8 @@ impl ContentBlock {
             Self::ToolUse { id, name, input } => Some((id, name, input)),
             Self::Text { .. }
             | Self::Thinking { .. }
+            | Self::SignedThinking { .. }
+            | Self::RedactedThinking { .. }
             | Self::EncryptedReasoning { .. }
             | Self::ToolResult { .. } => None,
         }

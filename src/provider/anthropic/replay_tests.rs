@@ -30,6 +30,8 @@ mod tests {
     };
 
     const MODEL: &str = "claude-sonnet-4-5-20250929";
+    const SIGNED_REDACTED_SSE: &str = include_str!("fixtures/signed_redacted.sse");
+    const TOOL_SSE: &str = include_str!("fixtures/tool_use.sse");
 
     struct Loopback {
         endpoint: String,
@@ -87,7 +89,9 @@ mod tests {
                 let mut content_length = 0usize;
                 loop {
                     let mut line = String::new();
-                    socket.read_line(&mut line).await.unwrap();
+                    if socket.read_line(&mut line).await.unwrap() == 0 {
+                        return;
+                    }
                     if line == "\r\n" {
                         break;
                     }
@@ -118,231 +122,14 @@ mod tests {
         Loopback { endpoint, requests }
     }
 
-    fn sse(events: &[(&str, JsonValue)]) -> String {
-        let mut body = String::new();
-        for (name, data) in events {
-            body.push_str("event: ");
-            body.push_str(name);
-            body.push_str("\ndata: ");
-            body.push_str(&data.to_string());
-            body.push_str("\n\n");
-        }
-        body
-    }
-
-    fn message_start() -> JsonValue {
-        json!({
-            "type": "message_start",
-            "message": {
-                "id": "msg_fixture",
-                "type": "message",
-                "role": "assistant",
-                "model": MODEL,
-                "content": [],
-                "stop_reason": null,
-                "stop_sequence": null,
-                "usage": {"input_tokens": 11, "output_tokens": 0}
-            }
-        })
-    }
-
-    fn message_delta(stop_reason: &str) -> JsonValue {
-        json!({
-            "type": "message_delta",
-            "delta": {"stop_reason": stop_reason},
-            "usage": {"output_tokens": 9}
-        })
-    }
-
     fn text_response(text: &str) -> String {
-        sse(&[
-            ("message_start", message_start()),
-            (
-                "content_block_start",
-                json!({
-                    "type": "content_block_start",
-                    "index": 0,
-                    "content_block": {"type": "text", "text": ""}
-                }),
-            ),
-            (
-                "content_block_delta",
-                json!({
-                    "type": "content_block_delta",
-                    "index": 0,
-                    "delta": {"type": "text_delta", "text": text}
-                }),
-            ),
-            (
-                "content_block_stop",
-                json!({"type": "content_block_stop", "index": 0}),
-            ),
-            ("message_delta", message_delta("end_turn")),
-            ("message_stop", json!({"type": "message_stop"})),
-        ])
-    }
-
-    /// Provider-shaped thinking turn: the signature arrives in two deltas and
-    /// the redacted payload arrives whole on the block start.
-    fn signed_redacted_response() -> String {
-        sse(&[
-            ("message_start", message_start()),
-            (
-                "content_block_start",
-                json!({
-                    "type": "content_block_start",
-                    "index": 0,
-                    "content_block": {"type": "thinking", "thinking": ""}
-                }),
-            ),
-            (
-                "content_block_delta",
-                json!({
-                    "type": "content_block_delta",
-                    "index": 0,
-                    "delta": {"type": "thinking_delta", "thinking": "plan "}
-                }),
-            ),
-            (
-                "content_block_delta",
-                json!({
-                    "type": "content_block_delta",
-                    "index": 0,
-                    "delta": {"type": "thinking_delta", "thinking": "more"}
-                }),
-            ),
-            (
-                "content_block_delta",
-                json!({
-                    "type": "content_block_delta",
-                    "index": 0,
-                    "delta": {"type": "signature_delta", "signature": "sig_"}
-                }),
-            ),
-            (
-                "content_block_delta",
-                json!({
-                    "type": "content_block_delta",
-                    "index": 0,
-                    "delta": {"type": "signature_delta", "signature": "abc"}
-                }),
-            ),
-            (
-                "content_block_stop",
-                json!({"type": "content_block_stop", "index": 0}),
-            ),
-            (
-                "content_block_start",
-                json!({
-                    "type": "content_block_start",
-                    "index": 1,
-                    "content_block": {
-                        "type": "redacted_thinking",
-                        "data": "opaque-redacted"
-                    }
-                }),
-            ),
-            (
-                "content_block_stop",
-                json!({"type": "content_block_stop", "index": 1}),
-            ),
-            (
-                "content_block_start",
-                json!({
-                    "type": "content_block_start",
-                    "index": 2,
-                    "content_block": {"type": "text", "text": ""}
-                }),
-            ),
-            (
-                "content_block_delta",
-                json!({
-                    "type": "content_block_delta",
-                    "index": 2,
-                    "delta": {"type": "text_delta", "text": "ANSWER"}
-                }),
-            ),
-            (
-                "content_block_stop",
-                json!({"type": "content_block_stop", "index": 2}),
-            ),
-            ("message_delta", message_delta("end_turn")),
-            ("message_stop", json!({"type": "message_stop"})),
-        ])
-    }
-
-    fn tool_response() -> String {
-        sse(&[
-            ("message_start", message_start()),
-            (
-                "content_block_start",
-                json!({
-                    "type": "content_block_start",
-                    "index": 0,
-                    "content_block": {"type": "thinking", "thinking": ""}
-                }),
-            ),
-            (
-                "content_block_delta",
-                json!({
-                    "type": "content_block_delta",
-                    "index": 0,
-                    "delta": {"type": "thinking_delta", "thinking": "tool plan"}
-                }),
-            ),
-            (
-                "content_block_delta",
-                json!({
-                    "type": "content_block_delta",
-                    "index": 0,
-                    "delta": {"type": "signature_delta", "signature": "tool_sig"}
-                }),
-            ),
-            (
-                "content_block_stop",
-                json!({"type": "content_block_stop", "index": 0}),
-            ),
-            (
-                "content_block_start",
-                json!({
-                    "type": "content_block_start",
-                    "index": 1,
-                    "content_block": {
-                        "type": "tool_use",
-                        "id": "toolu_fixture",
-                        "name": "read_file"
-                    }
-                }),
-            ),
-            (
-                "content_block_delta",
-                json!({
-                    "type": "content_block_delta",
-                    "index": 1,
-                    "delta": {"type": "input_json_delta", "partial_json": "{\"path\":\""}
-                }),
-            ),
-            (
-                "content_block_delta",
-                json!({
-                    "type": "content_block_delta",
-                    "index": 1,
-                    "delta": {"type": "input_json_delta", "partial_json": "/tmp/a\"}"}
-                }),
-            ),
-            (
-                "content_block_stop",
-                json!({"type": "content_block_stop", "index": 1}),
-            ),
-            ("message_delta", message_delta("tool_use")),
-            ("message_stop", json!({"type": "message_stop"})),
-        ])
+        include_str!("fixtures/text.sse").replace("__TEXT__", text)
     }
 
     #[tokio::test]
     async fn signed_redacted_history_replays_with_thinking_off_and_on() {
         let server = loopback(vec![
-            signed_redacted_response(),
+            SIGNED_REDACTED_SSE.to_owned(),
             text_response("OFF-SECOND"),
             text_response("ON-SECOND"),
         ])
@@ -456,7 +243,7 @@ mod tests {
 
     #[tokio::test]
     async fn tool_result_continuation_keeps_signed_thinking() {
-        let server = loopback(vec![tool_response(), text_response("TOOL-ANSWER")]).await;
+        let server = loopback(vec![TOOL_SSE.to_owned(), text_response("TOOL-ANSWER")]).await;
         let provider = provider(&server.endpoint, Some(ThinkingConfig::new(1024).unwrap()));
         let tool = ToolDefinition::simple(ToolName::new("read_file").unwrap(), "Read a file.");
         let first = complete(

@@ -162,8 +162,6 @@ fn convert_messages(
                         None => continue,
                     }
                 }
-                // Signature/data replay belongs to the Bedrock provider unit;
-                // the shared representation must round-trip first.
                 ContentBlock::SignedThinking { text, .. } => {
                     match replay_thinking_block(text, thinking_enabled) {
                         Some(block) => content_blocks.push(block),

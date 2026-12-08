@@ -206,10 +206,8 @@ pub enum ContentBlock {
     /// Reasoning/thinking content (from extended thinking, o1, GPT-5.x)
     Thinking { text: String },
 
-    /// Signed reasoning content (Anthropic extended thinking). The signature
-    /// is the provider-attached proof required to replay the block in a
-    /// later turn. `text` may be empty when the provider signs an opaque
-    /// reasoning block.
+    /// Reasoning text and the provider signature for the block (Anthropic
+    /// extended thinking). `text` may be empty.
     SignedThinking { text: String, signature: String },
 
     /// Opaque safety-flagged reasoning block (Anthropic redacted thinking).

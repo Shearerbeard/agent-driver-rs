@@ -144,8 +144,6 @@ impl AnthropicProvider {
                     "type": "thinking",
                     "thinking": text
                 })),
-                // Signature/data replay belongs to the Anthropic provider
-                // unit; the shared representation must round-trip first.
                 ContentBlock::SignedThinking { text, .. } => Some(serde_json::json!({
                     "type": "thinking",
                     "thinking": text

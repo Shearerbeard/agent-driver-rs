@@ -35,9 +35,8 @@ pub enum StreamDelta {
     /// Thinking block signature (Claude extended thinking)
     SignatureDelta { signature: String },
 
-    /// Opaque safety-flagged reasoning data (Claude redacted thinking).
-    /// Atomic, not incremental: the whole replayable payload arrives at once
-    /// with the block that owns it.
+    /// Complete opaque safety-flagged reasoning payload (Claude redacted
+    /// thinking). Each delta is a whole value, not an incremental chunk.
     RedactedThinkingDelta { data: String },
 
     /// A fully materialized reasoning item (OpenAI Responses encrypted
@@ -246,11 +245,7 @@ impl CollectedResponse {
                 self.pending_signature.push_str(&signature);
             }
             StreamDelta::RedactedThinkingDelta { data } => {
-                // Opaque reasoning payload for the current thinking block.
-                // Presence, not length, marks the block as redacted.
-                self.pending_redacted
-                    .get_or_insert_with(String::new)
-                    .push_str(&data);
+                self.pending_redacted = Some(data);
             }
             StreamDelta::ReasoningItemDelta { id, encrypted } => {
                 // Atomic replayable reasoning item: buffered whole, and

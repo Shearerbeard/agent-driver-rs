@@ -8,7 +8,7 @@
 //! - Parsing `ConverseStreamOutput` events into the library's `StreamEvent` enum
 //! - Inference profile support for cross-region routing
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 
@@ -157,13 +157,13 @@ fn convert_messages(
                     content_blocks.push(BedrockContentBlock::Text(text.clone()));
                 }
                 ContentBlock::Thinking { text } => {
-                    match replay_thinking_block(text, thinking_enabled) {
+                    match replay_thinking_block(text, None, thinking_enabled) {
                         Some(block) => content_blocks.push(block),
                         None => continue,
                     }
                 }
-                ContentBlock::SignedThinking { text, .. } => {
-                    match replay_thinking_block(text, thinking_enabled) {
+                ContentBlock::SignedThinking { text, signature } => {
+                    match replay_thinking_block(text, Some(signature), thinking_enabled) {
                         Some(block) => content_blocks.push(block),
                         None => continue,
                     }
@@ -372,11 +372,14 @@ impl Provider for BedrockProvider {
             // drain the buffer before fetching the next raw event.
             //
             // Buffer bound: parse_bedrock_event returns at most 2
-            // events per Bedrock stream event (the worst case is
-            // ContentBlockStart for a tool_use, which emits
-            // ContentBlockStart + ToolUseStart). All other event types produce
-            // 0 or 1 events. The buffer is fully drained before fetching the
-            // next raw event, so it never accumulates across events.
+            // events per Bedrock stream event. A tool-use start emits
+            // ContentBlockStart + ToolUseStart; the first delta of a
+            // block without an emitted start emits ContentBlockStart
+            // + that delta; and a stop without an emitted start emits
+            // ContentBlockStart + ContentBlockStop. All other event types
+            // produce 0 or 1 events. The buffer is fully drained before
+            // fetching the next raw event, so it never accumulates across
+            // events.
             let event_stream = futures::stream::unfold(
                 (
                     stream,
@@ -477,8 +480,26 @@ impl Provider for BedrockProvider {
 #[derive(Default)]
 struct StreamState {
     tool_call_ids: HashMap<usize, String>,
+    /// Block indexes whose typed `ContentBlockStart` has been emitted.
+    typed_starts: HashSet<usize>,
     /// Stored from MessageStop, emitted with Metadata for a single Completed event
     stop_reason: Option<StopReason>,
+}
+
+impl StreamState {
+    /// Emit the `ContentBlockStart` for a block unless one was already emitted.
+    /// The type comes from the first delta when the start frame supplied none.
+    fn ensure_typed_start(
+        &mut self,
+        index: usize,
+        block_type: ContentBlockType,
+    ) -> Vec<Result<StreamEvent, StreamError>> {
+        if self.typed_starts.insert(index) {
+            vec![Ok(StreamEvent::ContentBlockStart { index, block_type })]
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 /// Check if two sets of content blocks can be merged into a single Bedrock message.
@@ -499,25 +520,30 @@ fn blocks_compatible(existing: &[BedrockContentBlock], new: &[BedrockContentBloc
 /// Build the wire shape for one replayed `Thinking` block.
 ///
 /// With thinking configured, the block replays as a `ReasoningContent`
-/// block. Without it, the block flattens to `<thinking>` text so models
-/// that reject reasoning input still receive the context. An empty
-/// reasoning text returns `None`: Bedrock rejects a `ReasoningContent`
-/// block with no content.
-fn replay_thinking_block(text: &str, thinking_enabled: bool) -> Option<BedrockContentBlock> {
+/// block carrying the provider signature when one is present. Without it,
+/// the block flattens to `<thinking>` text so models that reject reasoning
+/// input still receive the context. An empty unsigned block returns `None`;
+/// a signed block keeps its empty text so the signature survives.
+fn replay_thinking_block(
+    text: &str,
+    signature: Option<&str>,
+    thinking_enabled: bool,
+) -> Option<BedrockContentBlock> {
     if !thinking_enabled {
         return Some(BedrockContentBlock::Text(format!(
             "<thinking>{text}</thinking>"
         )));
     }
-    if text.is_empty() {
+    if text.is_empty() && signature.is_none() {
         return None;
     }
     #[allow(
         clippy::expect_used,
-        reason = "text is non-empty, the only required ReasoningTextBlock field"
+        reason = "text is always set by the builder call, including when empty"
     )]
     let reasoning = aws_sdk_bedrockruntime::types::ReasoningTextBlock::builder()
         .text(text)
+        .set_signature(signature.map(str::to_owned))
         .build()
         .expect("text is set, the only required field");
     Some(BedrockContentBlock::ReasoningContent(
@@ -591,6 +617,7 @@ fn parse_bedrock_event(
                         state
                             .tool_call_ids
                             .insert(index, tool.tool_use_id().to_owned());
+                        state.typed_starts.insert(index);
 
                         vec![
                             Ok(StreamEvent::ContentBlockStart {
@@ -603,20 +630,21 @@ fn parse_bedrock_event(
                             })),
                         ]
                     }
-                    _ => vec![Ok(StreamEvent::ContentBlockStart {
-                        index,
-                        block_type: ContentBlockType::Text,
-                    })],
+                    _ => {
+                        state.typed_starts.insert(index);
+                        vec![Ok(StreamEvent::ContentBlockStart {
+                            index,
+                            block_type: ContentBlockType::Text,
+                        })]
+                    }
                 }
             } else {
-                vec![Ok(StreamEvent::ContentBlockStart {
-                    index,
-                    block_type: ContentBlockType::Text,
-                })]
+                vec![]
             }
         }
         ConverseStreamOutput::ContentBlockDelta(delta) => {
             if let Some(d) = delta.delta() {
+                let index = usize::try_from(delta.content_block_index()).unwrap_or(0);
                 // ContentBlockDelta is #[non_exhaustive] in the AWS SDK
                 #[allow(
                     clippy::wildcard_enum_match_arm,
@@ -624,12 +652,13 @@ fn parse_bedrock_event(
                 )]
                 match d {
                     aws_sdk_bedrockruntime::types::ContentBlockDelta::Text(text) => {
-                        vec![Ok(StreamEvent::Delta(StreamDelta::TextDelta {
+                        let mut events = state.ensure_typed_start(index, ContentBlockType::Text);
+                        events.push(Ok(StreamEvent::Delta(StreamDelta::TextDelta {
                             text: text.clone(),
-                        }))]
+                        })));
+                        events
                     }
                     aws_sdk_bedrockruntime::types::ContentBlockDelta::ToolUse(tool) => {
-                        let index = usize::try_from(delta.content_block_index()).unwrap_or(0);
                         let Some(id) = state.tool_call_ids.get(&index) else {
                             return vec![Err(StreamError::Deserialize {
                                 message: format!(
@@ -651,18 +680,27 @@ fn parse_bedrock_event(
                             clippy::wildcard_enum_match_arm,
                             reason = "AWS SDK enum is #[non_exhaustive]"
                         )]
-                        match reasoning {
+                        let delta = match reasoning {
                             aws_sdk_bedrockruntime::types::ReasoningContentBlockDelta::Text(
                                 text,
-                            ) => vec![Ok(StreamEvent::Delta(StreamDelta::ThinkingDelta {
+                            ) => Some(StreamDelta::ThinkingDelta {
                                 thinking: text.clone(),
-                            }))],
+                            }),
                             aws_sdk_bedrockruntime::types::ReasoningContentBlockDelta::Signature(
                                 signature,
-                            ) => vec![Ok(StreamEvent::Delta(StreamDelta::SignatureDelta {
+                            ) => Some(StreamDelta::SignatureDelta {
                                 signature: signature.clone(),
-                            }))],
-                            _ => vec![],
+                            }),
+                            _ => None,
+                        };
+                        match delta {
+                            Some(delta) => {
+                                let mut events =
+                                    state.ensure_typed_start(index, ContentBlockType::Thinking);
+                                events.push(Ok(StreamEvent::Delta(delta)));
+                                events
+                            }
+                            None => vec![],
                         }
                     }
                     _ => vec![],
@@ -674,7 +712,10 @@ fn parse_bedrock_event(
         ConverseStreamOutput::ContentBlockStop(stop) => {
             let index = usize::try_from(stop.content_block_index()).unwrap_or(0);
             state.tool_call_ids.remove(&index);
-            vec![Ok(StreamEvent::ContentBlockStop { index })]
+            let mut events = state.ensure_typed_start(index, ContentBlockType::Text);
+            state.typed_starts.remove(&index);
+            events.push(Ok(StreamEvent::ContentBlockStop { index }));
+            events
         }
         ConverseStreamOutput::MessageStop(stop) => {
             // Store stop_reason in state; emit Completed only from Metadata
@@ -1051,7 +1092,7 @@ mod tests {
         BedrockReasoningContentBlockDelta::Signature(signature.to_owned())
     }
 
-    /// A reasoning text delta surfaces as ThinkingDelta.
+    /// A reasoning text delta surfaces as a ThinkingDelta after its typed start.
     #[test]
     fn reasoning_text_delta_surfaces_as_thinking_delta() {
         let mut state = StreamState::default();
@@ -1059,8 +1100,19 @@ mod tests {
             bedrock_reasoning_delta(reasoning_text_delta("91 is not prime")),
             &mut state,
         );
-        assert_eq!(events.len(), 1);
-        match events.into_iter().next().unwrap().unwrap() {
+        assert_eq!(
+            events.len(),
+            2,
+            "the first reasoning delta emits its typed start",
+        );
+        assert!(matches!(
+            &events[0],
+            Ok(StreamEvent::ContentBlockStart {
+                index: 0,
+                block_type: ContentBlockType::Thinking,
+            })
+        ));
+        match events.into_iter().nth(1).unwrap().unwrap() {
             StreamEvent::Delta(StreamDelta::ThinkingDelta { thinking }) => {
                 assert_eq!(thinking, "91 is not prime");
             }
@@ -1068,8 +1120,9 @@ mod tests {
         }
     }
 
-    /// A reasoning signature delta surfaces as SignatureDelta: the stream
-    /// vocabulary carries it so downstream accumulation can retain it.
+    /// A reasoning signature delta surfaces as a SignatureDelta after its
+    /// typed start: the stream vocabulary carries it so downstream
+    /// accumulation can retain it.
     #[test]
     fn reasoning_signature_delta_surfaces_as_signature_delta() {
         let mut state = StreamState::default();
@@ -1077,8 +1130,19 @@ mod tests {
             bedrock_reasoning_delta(reasoning_signature_delta("sig-1")),
             &mut state,
         );
-        assert_eq!(events.len(), 1);
-        match events.into_iter().next().unwrap().unwrap() {
+        assert_eq!(
+            events.len(),
+            2,
+            "the first reasoning delta emits its typed start",
+        );
+        assert!(matches!(
+            &events[0],
+            Ok(StreamEvent::ContentBlockStart {
+                index: 0,
+                block_type: ContentBlockType::Thinking,
+            })
+        ));
+        match events.into_iter().nth(1).unwrap().unwrap() {
             StreamEvent::Delta(StreamDelta::SignatureDelta { signature }) => {
                 assert_eq!(signature, "sig-1");
             }
@@ -1151,6 +1215,42 @@ mod tests {
         }
     }
 
+    /// An unsigned empty text block has no replayable content and is dropped.
+    #[test]
+    fn empty_unsigned_thinking_replays_no_block() {
+        let messages = vec![Message::new(
+            Role::Assistant,
+            vec![ContentBlock::Thinking {
+                text: String::new(),
+            }],
+        )];
+
+        let bedrock = convert_messages(&messages, true).unwrap();
+        assert!(
+            bedrock.is_empty(),
+            "an unsigned empty reasoning block must not reach Bedrock",
+        );
+    }
+
+    /// Without thinking configured, an empty signed block keeps the
+    /// historical flattening rather than becoming an empty reasoning block.
+    #[test]
+    fn empty_signed_thinking_flattens_when_not_configured() {
+        let messages = vec![Message::new(
+            Role::Assistant,
+            vec![ContentBlock::SignedThinking {
+                text: String::new(),
+                signature: "sig-1".to_owned(),
+            }],
+        )];
+
+        let bedrock = convert_messages(&messages, false).unwrap();
+        assert_eq!(
+            bedrock[0].content()[0],
+            BedrockContentBlock::Text("<thinking></thinking>".to_owned()),
+        );
+    }
+
     /// The thinking request document carries the enabled type and budget.
     #[test]
     fn thinking_request_fields_shape() {
@@ -1170,3 +1270,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod replay_tests;

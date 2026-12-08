@@ -35,6 +35,9 @@ pub struct AnthropicProvider {
     config: AnthropicConfig,
     client: reqwest::Client,
     info: ProviderInfo,
+    /// Loopback endpoint override used by unit tests.
+    #[cfg(test)]
+    endpoint: Option<String>,
 }
 
 impl AnthropicProvider {
@@ -58,7 +61,25 @@ impl AnthropicProvider {
             config,
             client,
             info,
+            #[cfg(test)]
+            endpoint: None,
         })
+    }
+
+    /// Point unit-test requests at a loopback fixture endpoint.
+    #[cfg(test)]
+    fn with_endpoint(mut self, endpoint: impl Into<String>) -> Self {
+        self.endpoint = Some(endpoint.into());
+        self
+    }
+
+    /// Messages API endpoint for this provider.
+    fn messages_endpoint(&self) -> &str {
+        #[cfg(test)]
+        if let Some(endpoint) = self.endpoint.as_deref() {
+            return endpoint;
+        }
+        ANTHROPIC_API_URL
     }
 
     /// Build the request body for the API
@@ -144,11 +165,15 @@ impl AnthropicProvider {
                     "type": "thinking",
                     "thinking": text
                 })),
-                ContentBlock::SignedThinking { text, .. } => Some(serde_json::json!({
+                ContentBlock::SignedThinking { text, signature } => Some(serde_json::json!({
                     "type": "thinking",
-                    "thinking": text
+                    "thinking": text,
+                    "signature": signature
                 })),
-                ContentBlock::RedactedThinking { .. } => None,
+                ContentBlock::RedactedThinking { data } => Some(serde_json::json!({
+                    "type": "redacted_thinking",
+                    "data": data
+                })),
                 ContentBlock::ToolUse { id, name, input } => Some(serde_json::json!({
                     "type": "tool_use",
                     "id": id.as_str(),
@@ -228,7 +253,7 @@ impl Provider for AnthropicProvider {
 
             let request_builder = self
                 .client
-                .post(ANTHROPIC_API_URL)
+                .post(self.messages_endpoint())
                 .headers(headers)
                 .json(&body);
 
@@ -344,7 +369,7 @@ fn parse_anthropic_event(
             state.current_block_index = index;
             let block_type = match content_block.r#type.as_str() {
                 "text" => ContentBlockType::Text,
-                "thinking" => ContentBlockType::Thinking,
+                "thinking" | "redacted_thinking" => ContentBlockType::Thinking,
                 "tool_use" => ContentBlockType::ToolUse,
                 _ => ContentBlockType::Text,
             };
@@ -370,6 +395,20 @@ fn parse_anthropic_event(
                         name,
                     }));
                 }
+            }
+
+            // Redacted thinking arrives whole on the block start, not as a
+            // delta. The payload is opaque and replayed unchanged.
+            if content_block.r#type == "redacted_thinking" {
+                let Some(payload) = content_block.data else {
+                    return Some(Err(StreamError::Deserialize {
+                        message: "Anthropic redacted_thinking block has no data".to_owned(),
+                        raw_data: Some(data.to_owned()),
+                    }));
+                };
+                events.push(StreamEvent::Delta(StreamDelta::RedactedThinkingDelta {
+                    data: payload,
+                }));
             }
 
             events
@@ -516,6 +555,7 @@ struct ContentBlockData {
     r#type: String,
     id: Option<String>,
     name: Option<String>,
+    data: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -695,3 +735,6 @@ mod tests {
         assert!(parse_anthropic_event("not json", &mut state).is_none());
     }
 }
+
+#[cfg(test)]
+mod replay_tests;

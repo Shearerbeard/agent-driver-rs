@@ -269,7 +269,10 @@ fn build_input_items(request: &CompletionRequest) -> Vec<InputItem> {
                                 status: None,
                             })));
                         }
-                        ContentBlock::Thinking { .. } | ContentBlock::ToolResult { .. } => {}
+                        ContentBlock::Thinking { .. }
+                        | ContentBlock::SignedThinking { .. }
+                        | ContentBlock::RedactedThinking { .. }
+                        | ContentBlock::ToolResult { .. } => {}
                     }
                 }
                 flush_text(&mut items, &mut text);
@@ -1214,6 +1217,7 @@ mod tests {
             StreamDelta::TextDelta { text } => format!("text:{text:?}"),
             StreamDelta::ThinkingDelta { thinking } => format!("thinking:{thinking:?}"),
             StreamDelta::SignatureDelta { signature } => format!("signature:{signature:?}"),
+            StreamDelta::RedactedThinkingDelta { data } => format!("redacted:{data:?}"),
             StreamDelta::ReasoningItemDelta { id, encrypted } => {
                 format!("reasoning:{id}:{encrypted}")
             }
@@ -1230,6 +1234,10 @@ mod tests {
         match block {
             ContentBlock::Text { text } => format!("text:{text:?}"),
             ContentBlock::Thinking { text } => format!("thinking:{text:?}"),
+            ContentBlock::SignedThinking { text, signature } => {
+                format!("signed_thinking:{text:?}:{signature:?}")
+            }
+            ContentBlock::RedactedThinking { data } => format!("redacted_thinking:{data:?}"),
             ContentBlock::EncryptedReasoning { id, encrypted } => {
                 format!("encrypted:{id}:{encrypted}")
             }

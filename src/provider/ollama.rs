@@ -160,7 +160,14 @@ fn extract_text(content: &[ContentBlock]) -> String {
                 }
                 result.push_str(text);
             }
-            ContentBlock::EncryptedReasoning { .. }
+            ContentBlock::SignedThinking { text, .. } => {
+                if !result.is_empty() {
+                    result.push('\n');
+                }
+                result.push_str(text);
+            }
+            ContentBlock::RedactedThinking { .. }
+            | ContentBlock::EncryptedReasoning { .. }
             | ContentBlock::ToolUse { .. }
             | ContentBlock::ToolResult { .. } => {}
         }

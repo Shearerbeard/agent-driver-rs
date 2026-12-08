@@ -35,6 +35,11 @@ pub enum StreamDelta {
     /// Thinking block signature (Claude extended thinking)
     SignatureDelta { signature: String },
 
+    /// Opaque safety-flagged reasoning data (Claude redacted thinking).
+    /// Atomic, not incremental: the whole replayable payload arrives at once
+    /// with the block that owns it.
+    RedactedThinkingDelta { data: String },
+
     /// A fully materialized reasoning item (OpenAI Responses encrypted
     /// reasoning). Atomic, not incremental: the whole replayable item
     /// arrives at once when the request asked for encrypted content.
@@ -163,6 +168,12 @@ pub struct CollectedResponse {
     // Internal: accumulation state for streaming
     pending_text: String,
     pending_thinking: String,
+    /// Signature chunks for the current thinking block, concatenated in
+    /// arrival order. Empty means the block is unsigned.
+    pending_signature: String,
+    /// Opaque redacted-thinking payload for the current block. `Some` means
+    /// the block is redacted, even when the payload is empty.
+    pending_redacted: Option<String>,
     /// Replayable reasoning items, buffered so the flushed order is
     /// deterministic (reasoning precedes its message content, matching
     /// how reasoning streams arrive before the answer).
@@ -228,8 +239,18 @@ impl CollectedResponse {
                     pending.input_json.push_str(&partial_json);
                 }
             }
-            StreamDelta::SignatureDelta { .. } => {
-                // Signatures are metadata, not content - ignore for collection
+            StreamDelta::SignatureDelta { signature } => {
+                // Signature chunks belong to the current thinking block and
+                // are concatenated in arrival order; block ownership is
+                // settled when that block finalizes.
+                self.pending_signature.push_str(&signature);
+            }
+            StreamDelta::RedactedThinkingDelta { data } => {
+                // Opaque reasoning payload for the current thinking block.
+                // Presence, not length, marks the block as redacted.
+                self.pending_redacted
+                    .get_or_insert_with(String::new)
+                    .push_str(&data);
             }
             StreamDelta::ReasoningItemDelta { id, encrypted } => {
                 // Atomic replayable reasoning item: buffered whole, and
@@ -248,11 +269,7 @@ impl CollectedResponse {
                     text: std::mem::take(&mut self.pending_text),
                 });
             }
-            ContentBlockType::Thinking if !self.pending_thinking.is_empty() => {
-                self.content.push(ContentBlock::Thinking {
-                    text: std::mem::take(&mut self.pending_thinking),
-                });
-            }
+            ContentBlockType::Thinking => self.push_pending_thinking(),
             ContentBlockType::ToolUse => {
                 if let Some(id) = self.tool_block_indices.remove(&index) {
                     if let Some(pending) = self.pending_tool_uses.remove(&id) {
@@ -268,8 +285,30 @@ impl CollectedResponse {
                     }
                 }
             }
-            // Guard-failed fallthrough: empty pending text/thinking
-            ContentBlockType::Text | ContentBlockType::Thinking => {}
+            // Guard-failed fallthrough: empty pending text
+            ContentBlockType::Text => {}
+        }
+    }
+
+    /// Push the pending thinking-family block, if any.
+    ///
+    /// A redacted payload wins over text, and a signature turns the block
+    /// into signed thinking even when its text is empty. Unsigned,
+    /// non-redacted text keeps the plain thinking block unchanged.
+    fn push_pending_thinking(&mut self) {
+        if let Some(data) = self.pending_redacted.take() {
+            self.pending_thinking.clear();
+            self.pending_signature.clear();
+            self.content.push(ContentBlock::RedactedThinking { data });
+        } else if !self.pending_signature.is_empty() {
+            self.content.push(ContentBlock::SignedThinking {
+                text: std::mem::take(&mut self.pending_thinking),
+                signature: std::mem::take(&mut self.pending_signature),
+            });
+        } else if !self.pending_thinking.is_empty() {
+            self.content.push(ContentBlock::Thinking {
+                text: std::mem::take(&mut self.pending_thinking),
+            });
         }
     }
 
@@ -285,11 +324,7 @@ impl CollectedResponse {
                 text: std::mem::take(&mut self.pending_text),
             });
         }
-        if !self.pending_thinking.is_empty() {
-            self.content.push(ContentBlock::Thinking {
-                text: std::mem::take(&mut self.pending_thinking),
-            });
-        }
+        self.push_pending_thinking();
         for (_, pending) in std::mem::take(&mut self.pending_tool_uses) {
             // Fallback to empty object if accumulated JSON fragments are incomplete
             // (e.g., stream ended without explicit ContentBlockStop).
@@ -311,6 +346,8 @@ impl CollectedResponse {
             .filter_map(|b| match b {
                 ContentBlock::Text { text } => Some(text.as_str()),
                 ContentBlock::Thinking { .. }
+                | ContentBlock::SignedThinking { .. }
+                | ContentBlock::RedactedThinking { .. }
                 | ContentBlock::EncryptedReasoning { .. }
                 | ContentBlock::ToolUse { .. }
                 | ContentBlock::ToolResult { .. } => None,
@@ -325,8 +362,11 @@ impl CollectedResponse {
         self.content
             .iter()
             .filter_map(|b| match b {
-                ContentBlock::Thinking { text } => Some(text.as_str()),
+                ContentBlock::Thinking { text } | ContentBlock::SignedThinking { text, .. } => {
+                    Some(text.as_str())
+                }
                 ContentBlock::Text { .. }
+                | ContentBlock::RedactedThinking { .. }
                 | ContentBlock::EncryptedReasoning { .. }
                 | ContentBlock::ToolUse { .. }
                 | ContentBlock::ToolResult { .. } => None,
@@ -344,6 +384,8 @@ impl CollectedResponse {
                 ContentBlock::ToolUse { id, name, input } => Some((id, name, input)),
                 ContentBlock::Text { .. }
                 | ContentBlock::Thinking { .. }
+                | ContentBlock::SignedThinking { .. }
+                | ContentBlock::RedactedThinking { .. }
                 | ContentBlock::EncryptedReasoning { .. }
                 | ContentBlock::ToolResult { .. } => None,
             })
@@ -386,6 +428,8 @@ impl CollectedResponse {
                     }
                 }
                 ContentBlock::Thinking { .. }
+                | ContentBlock::SignedThinking { .. }
+                | ContentBlock::RedactedThinking { .. }
                 | ContentBlock::EncryptedReasoning { .. }
                 | ContentBlock::ToolUse { .. }
                 | ContentBlock::ToolResult { .. } => new_content.push(block),
@@ -506,6 +550,8 @@ impl ResponseAccumulator {
         self.response.content.clear();
         self.response.pending_text.clear();
         self.response.pending_thinking.clear();
+        self.response.pending_signature.clear();
+        self.response.pending_redacted = None;
         self.response.pending_reasoning.clear();
         self.response.pending_tool_uses.clear();
         self.response.pending_tool_index = None;

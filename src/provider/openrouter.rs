@@ -209,6 +209,7 @@ impl OpenRouterProvider {
                     }
                     ContentBlock::EncryptedReasoning { .. }
                     | ContentBlock::RedactedThinking { .. }
+                    | ContentBlock::OpaqueReasoning { .. }
                     | ContentBlock::ToolResult { .. } => {}
                 }
             }
@@ -239,6 +240,7 @@ impl OpenRouterProvider {
                 ContentBlock::Thinking { .. }
                 | ContentBlock::SignedThinking { .. }
                 | ContentBlock::RedactedThinking { .. }
+                | ContentBlock::OpaqueReasoning { .. }
                 | ContentBlock::EncryptedReasoning { .. }
                 | ContentBlock::ToolUse { .. }
                 | ContentBlock::ToolResult { .. } => None,

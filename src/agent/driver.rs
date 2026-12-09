@@ -466,6 +466,7 @@ pub(crate) async fn collect_with_observer(
                             | StreamEvent::Error { .. }
                             | StreamEvent::Delta(StreamDelta::SignatureDelta { .. })
                             | StreamEvent::Delta(StreamDelta::RedactedThinkingDelta { .. })
+                            | StreamEvent::Delta(StreamDelta::OpaqueReasoningDelta { .. })
                             | StreamEvent::Delta(StreamDelta::ReasoningItemDelta { .. })
                             | StreamEvent::Delta(StreamDelta::ToolUseStart { .. })
                             | StreamEvent::Delta(StreamDelta::ToolInputDelta { .. }) => {}

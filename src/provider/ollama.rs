@@ -167,6 +167,7 @@ fn extract_text(content: &[ContentBlock]) -> String {
                 result.push_str(text);
             }
             ContentBlock::RedactedThinking { .. }
+            | ContentBlock::OpaqueReasoning { .. }
             | ContentBlock::EncryptedReasoning { .. }
             | ContentBlock::ToolUse { .. }
             | ContentBlock::ToolResult { .. } => {}

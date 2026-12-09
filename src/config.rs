@@ -19,7 +19,8 @@ pub use ollama::{KeepAlive, NumCtx, OllamaConfig, OllamaModel, WellKnownOllamaMo
 pub(crate) use openai::OpenAiConnectionProfile;
 pub use openai::{
     CustomModelCapabilities, CustomOpenAiConfigBuilder, OpenAiApi, OpenAiChatReasoningOutput,
-    OpenAiConfig, OpenAiModel, ReasoningConfig, ReasoningEffort, ReasoningSummary,
+    OpenAiChatReasoningReplay, OpenAiConfig, OpenAiModel, ReasoningConfig, ReasoningEffort,
+    ReasoningSummary,
 };
 pub use openrouter::{
     OpenRouterConfig, OpenRouterModel, ProviderPreferences, WellKnownOpenRouterModel,

@@ -228,6 +228,7 @@ mod tests {
             reasoning: None,
             structured_output: false,
             chat_reasoning_output: OpenAiChatReasoningOutput::None,
+            chat_reasoning_replay: Default::default(),
             custom_capabilities: None,
         }
     }

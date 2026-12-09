@@ -75,6 +75,7 @@ fn build_config(
         reasoning: None,
         structured_output: false,
         chat_reasoning_output: Default::default(),
+        chat_reasoning_replay: Default::default(),
         custom_capabilities,
     }
 }

@@ -1,0 +1,10 @@
+data: {"id":"chatcmpl-baseten","object":"chat.completion.chunk","created":0,"model":"baseten/fixture","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"BASETEN-PLAN"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-baseten","object":"chat.completion.chunk","created":0,"model":"baseten/fixture","choices":[{"index":0,"delta":{"content":"BASETEN-"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-baseten","object":"chat.completion.chunk","created":0,"model":"baseten/fixture","choices":[{"index":0,"delta":{"content":"ANSWER"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-baseten","object":"chat.completion.chunk","created":0,"model":"baseten/fixture","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+

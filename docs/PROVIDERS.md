@@ -58,6 +58,7 @@ OPENAI_MAX_TOKENS=4096
 OPENAI_TEMPERATURE=0.7             # optional, not allowed on reasoning models
 # OPENAI_REASONING_EFFORT=medium   # optional on Responses reasoning models: none/minimal/low/medium/high/xhigh
 OPENAI_CHAT_REASONING_OUTPUT=none  # optional: none | reasoning_content | reasoning
+OPENAI_CHAT_REASONING_REPLAY=none  # optional outbound history: none | reasoning | reasoning_content
 # Custom models require all three explicit capability declarations:
 # OPENAI_CUSTOM_TEMPERATURE=true
 # OPENAI_CUSTOM_REASONING=false
@@ -85,6 +86,18 @@ OPENAI_CHAT_REASONING_OUTPUT=none  # optional: none | reasoning_content | reason
   Completions does not send this option. For compatible Chat endpoints,
   `OPENAI_CHAT_REASONING_OUTPUT` selects which streamed field wins if both
   `reasoning_content` and `reasoning` appear; either field remains readable.
+- **Chat reasoning replay is opt-in.** `OPENAI_CHAT_REASONING_REPLAY` selects
+  the assistant-history field for plaintext thinking: `reasoning`
+  (OpenRouter) or `reasoning_content` (Baseten, Fireworks, llama.cpp). The
+  setting is independent of `OPENAI_CHAT_REASONING_OUTPUT` and generation
+  settings. When enabled, `content` carries only the visible answer and
+  plaintext thinking is concatenated in its original order into the selected
+  field. Opaque, redacted, encrypted, and structured reasoning is not sent.
+  The default `none` keeps the existing reasoning-plus-answer content
+  flattening and sends no reasoning field. The setting is rejected on
+  `OPENAI_API=responses`. Programmatic callers set
+  `OpenAiConfig::chat_reasoning_replay` or
+  `CustomOpenAiConfigBuilder::with_chat_reasoning_replay`.
 - **Custom models must declare capabilities.** Set
   `OPENAI_CUSTOM_TEMPERATURE`, `OPENAI_CUSTOM_REASONING`, and
   `OPENAI_CUSTOM_STREAMING` (each `true` or `false`) for any model that is

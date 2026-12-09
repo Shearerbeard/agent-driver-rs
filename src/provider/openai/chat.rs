@@ -7,13 +7,16 @@
 use std::collections::HashMap;
 use std::pin::Pin;
 
+use serde_json::{Value as JsonValue, json};
+
+use crate::config::OpenAiChatReasoningReplay;
 use crate::error::{ProviderError, StreamError, StreamErrorKind};
 use crate::provider::{CompletionRequest, ProviderContext, ProviderKind};
 use crate::streaming::{
     CompletionMetadata, ContentBlockType, StopReason, StreamDelta, StreamEvent, StreamHandle,
     TokenUsage,
 };
-use crate::types::{ContentBlock, Message, ModelId, Role, ToolCallId, ToolName};
+use crate::types::{ContentBlock, Message, ModelId, Role, ToolCallId, ToolName, ToolResultContent};
 use async_openai::types::chat::{
     ChatCompletionMessageToolCall, ChatCompletionMessageToolCalls,
     ChatCompletionRequestAssistantMessageArgs, ChatCompletionRequestMessage,
@@ -66,6 +69,97 @@ pub struct ReasoningAwareDelta {
     pub reasoning: Option<String>,
     #[serde(flatten)]
     pub inner: ChatCompletionStreamResponseDelta,
+}
+
+/// The single system message text for the request.
+///
+/// `request.system` wins; otherwise the first `Role::System` message is used.
+fn resolve_system_text(request: &CompletionRequest) -> Option<String> {
+    request
+        .system
+        .as_ref()
+        .filter(|s| !s.as_str().is_empty())
+        .map(|s| s.as_str().to_owned())
+        .or_else(|| {
+            request
+                .messages
+                .iter()
+                .find(|m| m.role == Role::System)
+                .and_then(|m| {
+                    let text = joined_visible_text(&m.content, "\n");
+                    if text.is_empty() { None } else { Some(text) }
+                })
+        })
+}
+
+/// Visible text blocks joined by a caller-selected separator.
+fn joined_visible_text(content: &[ContentBlock], separator: &str) -> String {
+    content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            ContentBlock::Thinking { .. }
+            | ContentBlock::SignedThinking { .. }
+            | ContentBlock::RedactedThinking { .. }
+            | ContentBlock::OpaqueReasoning { .. }
+            | ContentBlock::EncryptedReasoning { .. }
+            | ContentBlock::ToolUse { .. }
+            | ContentBlock::ToolResult { .. } => None,
+        })
+        .collect::<Vec<_>>()
+        .join(separator)
+}
+
+/// Visible answer text as the caller observed it, with no inserted separator.
+fn visible_text(content: &[ContentBlock]) -> String {
+    joined_visible_text(content, "")
+}
+
+/// Plaintext thinking text in original block order.
+///
+/// Signed thinking contributes only its text; its signature is not plaintext
+/// reasoning and is never emitted. Redacted, opaque, and encrypted reasoning
+/// carry no plaintext and are skipped.
+fn plaintext_reasoning(content: &[ContentBlock]) -> String {
+    let mut reasoning = String::new();
+    for block in content {
+        match block {
+            ContentBlock::Thinking { text } | ContentBlock::SignedThinking { text, .. } => {
+                reasoning.push_str(text);
+            }
+            ContentBlock::Text { .. }
+            | ContentBlock::RedactedThinking { .. }
+            | ContentBlock::OpaqueReasoning { .. }
+            | ContentBlock::EncryptedReasoning { .. }
+            | ContentBlock::ToolUse { .. }
+            | ContentBlock::ToolResult { .. } => {}
+        }
+    }
+    reasoning
+}
+
+/// OpenAI Chat `tool_calls` array for one assistant message.
+fn tool_calls_json(content: &[ContentBlock]) -> Vec<JsonValue> {
+    content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ToolUse { id, name, input } => Some(json!({
+                "id": id.as_str(),
+                "type": "function",
+                "function": {
+                    "name": name.as_str(),
+                    "arguments": serde_json::to_string(input).unwrap_or_default(),
+                },
+            })),
+            ContentBlock::Text { .. }
+            | ContentBlock::Thinking { .. }
+            | ContentBlock::SignedThinking { .. }
+            | ContentBlock::RedactedThinking { .. }
+            | ContentBlock::OpaqueReasoning { .. }
+            | ContentBlock::EncryptedReasoning { .. }
+            | ContentBlock::ToolResult { .. } => None,
+        })
+        .collect()
 }
 
 #[allow(
@@ -243,37 +337,7 @@ impl OpenAiProvider {
     ) -> Result<Vec<ChatCompletionRequestMessage>, ProviderError> {
         let mut messages = Vec::new();
 
-        let system_text = request
-            .system
-            .as_ref()
-            .filter(|s| !s.as_str().is_empty())
-            .map(|s| s.as_str().to_owned())
-            .or_else(|| {
-                request
-                    .messages
-                    .iter()
-                    .find(|m| m.role == Role::System)
-                    .and_then(|m| {
-                        let text = m
-                            .content
-                            .iter()
-                            .filter_map(|b| match b {
-                                ContentBlock::Text { text } => Some(text.as_str()),
-                                ContentBlock::Thinking { .. }
-                                | ContentBlock::SignedThinking { .. }
-                                | ContentBlock::RedactedThinking { .. }
-                                | ContentBlock::OpaqueReasoning { .. }
-                                | ContentBlock::EncryptedReasoning { .. }
-                                | ContentBlock::ToolUse { .. }
-                                | ContentBlock::ToolResult { .. } => None,
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        if text.is_empty() { None } else { Some(text) }
-                    })
-            });
-
-        if let Some(system) = system_text {
+        if let Some(system) = resolve_system_text(request) {
             messages.push(
                 ChatCompletionRequestSystemMessageArgs::default()
                     .content(system)
@@ -295,6 +359,87 @@ impl OpenAiProvider {
         messages.extend(self.convert_messages(&conversation_messages)?);
 
         Ok(messages)
+    }
+
+    /// Build assistant-history messages for opt-in plaintext reasoning replay.
+    ///
+    /// `content` carries only visible answer text. Plaintext thinking is
+    /// concatenated in block order into the selected `reasoning` or
+    /// `reasoning_content` field. Opaque, redacted, and encrypted reasoning is
+    /// never serialized. Tool-only turns omit `content`, and tool results keep
+    /// their existing role/tool_call_id shape.
+    fn build_messages_value(
+        &self,
+        request: &CompletionRequest,
+        replay: OpenAiChatReasoningReplay,
+    ) -> Vec<JsonValue> {
+        let mut messages = Vec::new();
+
+        if let Some(system) = resolve_system_text(request) {
+            messages.push(json!({ "role": "system", "content": system }));
+        }
+
+        let reasoning_field = match replay {
+            OpenAiChatReasoningReplay::Reasoning => Some("reasoning"),
+            OpenAiChatReasoningReplay::ReasoningContent => Some("reasoning_content"),
+            OpenAiChatReasoningReplay::None => None,
+        };
+
+        for msg in request.messages.iter().filter(|m| m.role != Role::System) {
+            match msg.role {
+                Role::System => {}
+                Role::User => {
+                    let text = joined_visible_text(&msg.content, "\n");
+                    if !text.is_empty() {
+                        messages.push(json!({ "role": "user", "content": text }));
+                    }
+                }
+                Role::Assistant => {
+                    let text = visible_text(&msg.content);
+                    let reasoning = plaintext_reasoning(&msg.content);
+                    let tool_calls = tool_calls_json(&msg.content);
+                    if text.is_empty() && reasoning.is_empty() && tool_calls.is_empty() {
+                        continue;
+                    }
+
+                    let mut message = serde_json::Map::new();
+                    message.insert("role".to_owned(), JsonValue::String("assistant".to_owned()));
+                    if !text.is_empty() {
+                        message.insert("content".to_owned(), JsonValue::String(text));
+                    }
+                    if let Some(field) = reasoning_field {
+                        if !reasoning.is_empty() {
+                            message.insert(field.to_owned(), JsonValue::String(reasoning));
+                        }
+                    }
+                    if !tool_calls.is_empty() {
+                        message.insert("tool_calls".to_owned(), JsonValue::Array(tool_calls));
+                    }
+                    messages.push(JsonValue::Object(message));
+                }
+                Role::Tool => {
+                    for block in &msg.content {
+                        if let ContentBlock::ToolResult {
+                            tool_use_id,
+                            content,
+                            ..
+                        } = block
+                        {
+                            let content_str = match content {
+                                ToolResultContent::Text(s) => s.clone(),
+                            };
+                            messages.push(json!({
+                                "role": "tool",
+                                "tool_call_id": tool_use_id.as_str(),
+                                "content": content_str,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+
+        messages
     }
 
     /// Convert our tools to OpenAI format
@@ -322,11 +467,13 @@ impl OpenAiProvider {
             .collect()
     }
 
-    /// Build the Chat Completions request body, enforcing the
-    /// profile's model and capability contract.
+    /// Build the typed Chat Completions request, enforcing the profile's
+    /// model and capability contract.
     ///
+    /// This is the default message shape. [`Self::build_chat_request_body`]
+    /// serializes it and applies the opt-in plaintext replay history shape.
     /// Separate from [`Self::complete_stream_chat`] so tests can pin the
-    /// wire shape and so the request-time validation seam is single.
+    /// default wire shape and so the request-time validation seam is single.
     fn build_chat_request(
         &self,
         request: &CompletionRequest,
@@ -412,6 +559,35 @@ impl OpenAiProvider {
             })
     }
 
+    /// Build the wire body, replacing only the assistant-history shape when
+    /// plaintext reasoning replay is opted in.
+    fn build_chat_request_body(
+        &self,
+        request: &CompletionRequest,
+    ) -> Result<JsonValue, ProviderError> {
+        let typed = self.build_chat_request(request)?;
+        let mut body = serde_json::to_value(typed).map_err(|e| ProviderError::InvalidRequest {
+            provider: ProviderKind::OpenAi,
+            message: format!("Failed to serialize request: {e}"),
+        })?;
+
+        let replay = self.profile.chat_reasoning_replay();
+        if replay != OpenAiChatReasoningReplay::None {
+            let Some(object) = body.as_object_mut() else {
+                return Err(ProviderError::InvalidRequest {
+                    provider: ProviderKind::OpenAi,
+                    message: "serialized Chat request was not an object".to_owned(),
+                });
+            };
+            object.insert(
+                "messages".to_owned(),
+                JsonValue::Array(self.build_messages_value(request, replay)),
+            );
+        }
+
+        Ok(body)
+    }
+
     /// Run one chat-completions streaming request (the `Provider` trait
     /// dispatches here when the API surface is chat completions).
     pub(super) fn complete_stream_chat(
@@ -422,15 +598,16 @@ impl OpenAiProvider {
         Box::pin(async move {
             let profile = &self.profile;
             let model = profile.model_id();
-            let openai_request = self.build_chat_request(&request)?;
+            let openai_request = self.build_chat_request_body(&request)?;
 
             // Create stream. The BYOT form is what keeps reasoning alive:
             // the spec-typed `create_stream` would deserialize each chunk
             // into `CreateChatCompletionStreamResponse`, whose delta struct
             // has no `reasoning_content` field, and serde would silently
             // drop it. `create_stream_byot` deserializes into
-            // [`ReasoningAwareChunk`] instead; the request is the same
-            // spec type (stream(true) is already set on the builder).
+            // [`ReasoningAwareChunk`] instead; the request body retains the
+            // spec shape and optionally carries the opted-in plaintext
+            // assistant-history field.
             let stream = self
                 .client
                 .chat()
@@ -438,7 +615,7 @@ impl OpenAiProvider {
                 .await
                 .map_err(|e| super::map_request_error(e.to_string(), model))?;
 
-            let event_stream = crate::provider::stream_adapter::buffered_sdk_stream(
+            let event_stream = crate::provider::stream_adapter::buffered_sdk_stream_with_final(
                 stream,
                 ctx.cancellation.clone(),
                 StreamState {
@@ -452,19 +629,7 @@ impl OpenAiProvider {
                         message: e.to_string(),
                     })],
                 },
-                |state| {
-                    if !state.completed {
-                        Some(Ok(StreamEvent::Completed {
-                            metadata: CompletionMetadata {
-                                model: state.model.clone(),
-                                stop_reason: state.stop_reason,
-                                usage: state.usage,
-                            },
-                        }))
-                    } else {
-                        None
-                    }
-                },
+                finalize_chat_stream,
             );
 
             Ok(StreamHandle::new(
@@ -476,17 +641,253 @@ impl OpenAiProvider {
     }
 }
 
+/// One contiguous Chat content run in first-seen order.
+struct Run {
+    kind: RunKind,
+    text: String,
+    tool_id: Option<String>,
+    tool_name: Option<ToolName>,
+    tool_arguments: String,
+    pending_arguments: Vec<String>,
+    tool_announced: bool,
+    live_started: bool,
+    live_stopped: bool,
+}
+
+#[derive(Clone, Copy)]
+enum RunKind {
+    Text,
+    Thinking,
+    Tool,
+}
+
+impl RunKind {
+    const fn block_type(self) -> ContentBlockType {
+        match self {
+            Self::Text => ContentBlockType::Text,
+            Self::Thinking => ContentBlockType::Thinking,
+            Self::Tool => ContentBlockType::ToolUse,
+        }
+    }
+}
+
+impl Run {
+    fn new(kind: RunKind) -> Self {
+        Self {
+            kind,
+            text: String::new(),
+            tool_id: None,
+            tool_name: None,
+            tool_arguments: String::new(),
+            pending_arguments: Vec::new(),
+            tool_announced: false,
+            live_started: false,
+            live_stopped: false,
+        }
+    }
+
+    fn to_content_block(&self) -> Option<ContentBlock> {
+        match self.kind {
+            RunKind::Text => {
+                if self.text.is_empty() {
+                    None
+                } else {
+                    Some(ContentBlock::Text {
+                        text: self.text.clone(),
+                    })
+                }
+            }
+            RunKind::Thinking => {
+                if self.text.is_empty() {
+                    None
+                } else {
+                    Some(ContentBlock::Thinking {
+                        text: self.text.clone(),
+                    })
+                }
+            }
+            RunKind::Tool => {
+                let id = self.tool_id.as_ref()?;
+                let name = self.tool_name.as_ref()?;
+                let input = if self.tool_arguments.is_empty() {
+                    json!({})
+                } else {
+                    serde_json::from_str(&self.tool_arguments).unwrap_or_else(|_| json!({}))
+                };
+                Some(ContentBlock::ToolUse {
+                    id: ToolCallId::new(id.as_str()),
+                    name: name.clone(),
+                    input,
+                })
+            }
+        }
+    }
+}
+
 /// State for tracking stream parsing
 #[derive(Default)]
 struct StreamState {
     model: Option<ModelId>,
     stop_reason: Option<StopReason>,
     usage: Option<TokenUsage>,
-    tool_call_ids: HashMap<usize, String>,
+    /// Content runs in first-seen/start order.
+    runs: Vec<Run>,
+    current_text_run: Option<usize>,
+    current_thinking_run: Option<usize>,
+    /// Provider tool index to its first-seen run.
+    tool_runs: HashMap<usize, usize>,
     started: bool,
-    completed: bool,
     /// Preferred Chat reasoning output field for this connection.
     reasoning_output: crate::config::OpenAiChatReasoningOutput,
+}
+
+impl StreamState {
+    fn push_run(
+        &mut self,
+        kind: RunKind,
+        events: &mut Vec<Result<StreamEvent, StreamError>>,
+    ) -> usize {
+        let index = self.runs.len();
+        self.runs.push(Run::new(kind));
+        // Tool runs reserve their ordinal at first sight but wait to emit a
+        // live start until id and name are known, so Start and ToolUseStart
+        // stay adjacent.
+        if !matches!(kind, RunKind::Tool) {
+            let block_type = kind.block_type();
+            self.runs[index].live_started = true;
+            events.push(Ok(StreamEvent::ContentBlockStart { index, block_type }));
+        }
+        index
+    }
+
+    fn end_run(&mut self, index: usize, events: &mut Vec<Result<StreamEvent, StreamError>>) {
+        if let Some(run) = self.runs.get_mut(index) {
+            if run.live_started && !run.live_stopped {
+                run.live_stopped = true;
+                events.push(Ok(StreamEvent::ContentBlockStop { index }));
+            }
+        }
+    }
+
+    fn end_text_thinking_runs(&mut self, events: &mut Vec<Result<StreamEvent, StreamError>>) {
+        if let Some(index) = self.current_text_run.take() {
+            self.end_run(index, events);
+        }
+        if let Some(index) = self.current_thinking_run.take() {
+            self.end_run(index, events);
+        }
+    }
+
+    fn begin_text_run(&mut self, events: &mut Vec<Result<StreamEvent, StreamError>>) -> usize {
+        if let Some(index) = self.current_text_run {
+            return index;
+        }
+        if let Some(index) = self.current_thinking_run.take() {
+            self.end_run(index, events);
+        }
+        let index = self.push_run(RunKind::Text, events);
+        self.current_text_run = Some(index);
+        index
+    }
+
+    fn begin_thinking_run(&mut self, events: &mut Vec<Result<StreamEvent, StreamError>>) -> usize {
+        if let Some(index) = self.current_thinking_run {
+            return index;
+        }
+        if let Some(index) = self.current_text_run.take() {
+            self.end_run(index, events);
+        }
+        let index = self.push_run(RunKind::Thinking, events);
+        self.current_thinking_run = Some(index);
+        index
+    }
+
+    fn begin_tool_run(
+        &mut self,
+        provider_index: usize,
+        events: &mut Vec<Result<StreamEvent, StreamError>>,
+    ) -> usize {
+        // A tool event ends the current text/thinking run, so a later text or
+        // thinking delta starts a new run in first-seen order.
+        self.end_text_thinking_runs(events);
+        if let Some(index) = self.tool_runs.get(&provider_index) {
+            return *index;
+        }
+        let index = self.push_run(RunKind::Tool, events);
+        self.tool_runs.insert(provider_index, index);
+        index
+    }
+
+    /// Emit `ToolUseStart` once, then drain any buffered argument fragments.
+    fn emit_tool_live(
+        &mut self,
+        run_index: usize,
+        events: &mut Vec<Result<StreamEvent, StreamError>>,
+    ) {
+        let run = &mut self.runs[run_index];
+        let Some(id) = run.tool_id.clone() else {
+            return;
+        };
+        if !run.tool_announced {
+            let Some(name) = run.tool_name.clone() else {
+                return;
+            };
+            if !run.live_started {
+                run.live_started = true;
+                events.push(Ok(StreamEvent::ContentBlockStart {
+                    index: run_index,
+                    block_type: ContentBlockType::ToolUse,
+                }));
+            }
+            run.tool_announced = true;
+            events.push(Ok(StreamEvent::Delta(StreamDelta::ToolUseStart {
+                id: ToolCallId::new(id.as_str()),
+                name,
+            })));
+        }
+        for fragment in run.pending_arguments.drain(..) {
+            events.push(Ok(StreamEvent::Delta(StreamDelta::ToolInputDelta {
+                id: ToolCallId::new(id.as_str()),
+                partial_json: fragment,
+            })));
+        }
+    }
+}
+
+/// Finalize a clean Chat stream as authoritative indexed blocks.
+///
+/// This runs for both a normal `finish_reason` and an accepted `[DONE]`/clean
+/// EOF. The adapter calls it only after the inner stream ends without a
+/// transport error or cancellation.
+fn finalize_chat_stream(state: &StreamState) -> Vec<Result<StreamEvent, StreamError>> {
+    let mut events = Vec::new();
+
+    // Close the live lifecycle in run order before replacing it with the
+    // authoritative block sequence.
+    for (index, run) in state.runs.iter().enumerate() {
+        if run.live_started && !run.live_stopped {
+            events.push(Ok(StreamEvent::ContentBlockStop { index }));
+        }
+    }
+
+    let blocks: Vec<ContentBlock> = state
+        .runs
+        .iter()
+        .filter_map(Run::to_content_block)
+        .collect();
+    for (index, block) in blocks.into_iter().enumerate() {
+        events.push(Ok(StreamEvent::BlockComplete { index, block }));
+    }
+
+    events.push(Ok(StreamEvent::Completed {
+        metadata: CompletionMetadata {
+            model: state.model.clone(),
+            stop_reason: state.stop_reason,
+            usage: state.usage,
+        },
+    }));
+
+    events
 }
 
 /// Parse an OpenAI streaming chunk
@@ -511,29 +912,9 @@ fn parse_openai_chunk(
                 usage: None,
             },
         }));
-        events.push(Ok(StreamEvent::ContentBlockStart {
-            index: 0,
-            block_type: ContentBlockType::Text,
-        }));
     }
 
     for choice in &response.choices {
-        // Check finish reason
-        if let Some(ref reason) = choice.finish_reason {
-            #[allow(
-                unreachable_patterns,
-                reason = "async-openai FinishReason may add variants"
-            )]
-            let reason = match reason {
-                FinishReason::Stop => StopReason::EndTurn,
-                FinishReason::Length => StopReason::MaxTokens,
-                FinishReason::ToolCalls => StopReason::ToolUse,
-                FinishReason::ContentFilter => StopReason::ContentFilter,
-                FinishReason::FunctionCall => StopReason::ToolUse,
-            };
-            state.stop_reason = Some(reason);
-        }
-
         // Process delta
         let delta = &choice.delta;
 
@@ -560,6 +941,8 @@ fn parse_openai_chunk(
             _ => None,
         };
         if let Some(rc) = reasoning_text {
+            let run_index = state.begin_thinking_run(&mut events);
+            state.runs[run_index].text.push_str(rc);
             events.push(Ok(StreamEvent::Delta(StreamDelta::ThinkingDelta {
                 thinking: rc.clone(),
             })));
@@ -568,6 +951,8 @@ fn parse_openai_chunk(
         // Text content
         if let Some(ref content) = delta.inner.content {
             if !content.is_empty() {
+                let run_index = state.begin_text_run(&mut events);
+                state.runs[run_index].text.push_str(content);
                 events.push(Ok(StreamEvent::Delta(StreamDelta::TextDelta {
                     text: content.clone(),
                 })));
@@ -578,52 +963,57 @@ fn parse_openai_chunk(
         if let Some(ref tool_calls) = delta.inner.tool_calls {
             for tc in tool_calls {
                 let tc_index = tc.index as usize;
+                let run_index = state.begin_tool_run(tc_index, &mut events);
 
-                // Tool call start
-                if let Some(ref id) = tc.id {
-                    state.tool_call_ids.insert(tc_index, id.clone());
-                }
-
-                if let Some(ref function) = tc.function {
-                    // Function name (tool start)
-                    if let Some(ref name) = function.name {
-                        let name = match ToolName::new(name) {
-                            Ok(name) => name,
-                            Err(e) => {
-                                events.push(Err(StreamError::Deserialize {
-                                    message: format!("invalid OpenAI tool name: {e}"),
-                                    raw_data: None,
-                                }));
-                                continue;
-                            }
-                        };
-
-                        events.push(Ok(StreamEvent::ContentBlockStart {
-                            index: tc_index,
-                            block_type: ContentBlockType::ToolUse,
-                        }));
-
-                        if let Some(id) = state.tool_call_ids.get(&tc_index) {
-                            events.push(Ok(StreamEvent::Delta(StreamDelta::ToolUseStart {
-                                id: ToolCallId::new(id),
-                                name,
-                            })));
-                        }
+                {
+                    let run = &mut state.runs[run_index];
+                    if let Some(ref id) = tc.id {
+                        run.tool_id = Some(id.clone());
                     }
 
-                    // Function arguments (tool input delta)
-                    if let Some(ref args) = function.arguments {
-                        if !args.is_empty() {
-                            if let Some(id) = state.tool_call_ids.get(&tc_index) {
-                                events.push(Ok(StreamEvent::Delta(StreamDelta::ToolInputDelta {
-                                    id: ToolCallId::new(id),
-                                    partial_json: args.clone(),
-                                })));
+                    if let Some(ref function) = tc.function {
+                        if let Some(ref name) = function.name {
+                            let name = match ToolName::new(name) {
+                                Ok(name) => name,
+                                Err(e) => {
+                                    events.push(Err(StreamError::Deserialize {
+                                        message: format!("invalid OpenAI tool name: {e}"),
+                                        raw_data: None,
+                                    }));
+                                    continue;
+                                }
+                            };
+                            run.tool_name = Some(name);
+                        }
+
+                        if let Some(ref args) = function.arguments {
+                            if !args.is_empty() {
+                                run.tool_arguments.push_str(args);
+                                run.pending_arguments.push(args.clone());
                             }
                         }
                     }
                 }
+
+                state.emit_tool_live(run_index, &mut events);
             }
+        }
+
+        // Record the terminal reason for the clean-EOF finalizer. Finalization
+        // itself runs only after the inner stream ends cleanly.
+        if let Some(ref reason) = choice.finish_reason {
+            #[allow(
+                unreachable_patterns,
+                reason = "async-openai FinishReason may add variants"
+            )]
+            let reason = match reason {
+                FinishReason::Stop => StopReason::EndTurn,
+                FinishReason::Length => StopReason::MaxTokens,
+                FinishReason::ToolCalls => StopReason::ToolUse,
+                FinishReason::ContentFilter => StopReason::ContentFilter,
+                FinishReason::FunctionCall => StopReason::ToolUse,
+            };
+            state.stop_reason = Some(reason);
         }
     }
 
@@ -1099,6 +1489,7 @@ mod tests {
             reasoning: None,
             structured_output: false,
             chat_reasoning_output: crate::config::OpenAiChatReasoningOutput::None,
+            chat_reasoning_replay: Default::default(),
             custom_capabilities: None,
         };
         let provider = OpenAiProvider::new(config).unwrap();
@@ -1167,6 +1558,7 @@ mod tests {
             reasoning: None,
             structured_output: false,
             chat_reasoning_output: output,
+            chat_reasoning_replay: Default::default(),
             custom_capabilities: capabilities,
         };
         OpenAiProvider::new(config).unwrap()
@@ -1198,6 +1590,32 @@ mod tests {
                 "stream": true,
                 "stream_options": { "include_usage": true }
             })
+        );
+    }
+
+    /// With replay disabled, the value sent to `create_stream_byot` is the
+    /// same JSON as the typed request. This keeps the default wire body
+    /// unchanged for existing callers.
+    #[test]
+    fn chat_request_body_default_matches_the_typed_request() {
+        let provider = chat_provider(
+            crate::config::OpenAiModel::Gpt4o,
+            crate::config::OpenAiChatReasoningOutput::None,
+            None,
+        );
+        let request = CompletionRequest::new(
+            ModelId::new("gpt-4o").unwrap(),
+            vec![Message::user("hello")],
+        );
+
+        let typed = serde_json::to_value(provider.build_chat_request(&request).unwrap())
+            .expect("typed request serializes");
+        let body = provider
+            .build_chat_request_body(&request)
+            .expect("wire body builds");
+        assert_eq!(
+            body, typed,
+            "default replay mode must keep the existing wire body",
         );
     }
 

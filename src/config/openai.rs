@@ -82,29 +82,26 @@ impl std::str::FromStr for OpenAiChatReasoningOutput {
     }
 }
 
-/// Preferred assistant-history field for plaintext Chat reasoning replay.
+/// Assistant-history field for plaintext Chat reasoning replay.
 ///
-/// This is an opt-in outbound setting. It is independent of the streamed
-/// [`OpenAiChatReasoningOutput`] preference and of generation-side reasoning
-/// configuration. The default [`Self::None`] keeps the existing behavior:
-/// thinking text is flattened into `content` and no provider-specific
-/// reasoning field is sent.
+/// The setting is opt-in and independent of [`OpenAiChatReasoningOutput`],
+/// which selects the streamed field. [`Self::None`] sends no reasoning field
+/// and leaves thinking text inside `content`.
 ///
 /// [`Self::Reasoning`] sends concatenated plaintext thinking in `reasoning`
 /// (OpenRouter). [`Self::ReasoningContent`] sends it in `reasoning_content`
-/// (Baseten, Fireworks, llama.cpp). Opaque or structured reasoning blocks are
-/// never emitted by either opt-in mode.
+/// (Baseten, Fireworks, llama.cpp).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum OpenAiChatReasoningReplay {
-    /// Keep the existing content flattening and send no reasoning field.
+    /// Send no reasoning field.
     #[default]
     None,
-    /// Replay plaintext thinking in the assistant message's `reasoning` field.
+    /// Send plaintext thinking in the assistant message's `reasoning` field.
     Reasoning,
-    /// Replay plaintext thinking in the assistant message's
-    /// `reasoning_content` field.
+    /// Send plaintext thinking in the assistant message's `reasoning_content`
+    /// field.
     ReasoningContent,
 }
 
@@ -177,11 +174,7 @@ pub struct OpenAiConfig {
     #[serde(default)]
     pub chat_reasoning_output: OpenAiChatReasoningOutput,
 
-    /// Opt-in assistant-history field for plaintext Chat reasoning replay.
-    ///
-    /// This is independent of [`Self::chat_reasoning_output`] and
-    /// [`Self::reasoning`]. The default [`OpenAiChatReasoningReplay::None`]
-    /// preserves the existing flattened-content behavior.
+    /// Assistant-history field for plaintext Chat reasoning replay.
     #[serde(default)]
     pub chat_reasoning_replay: OpenAiChatReasoningReplay,
 
@@ -253,7 +246,7 @@ impl CustomOpenAiConfigBuilder {
         self
     }
 
-    /// Opt in to plaintext reasoning replay in assistant history.
+    /// Set the assistant-history field for plaintext reasoning replay.
     pub fn with_chat_reasoning_replay(mut self, replay: OpenAiChatReasoningReplay) -> Self {
         self.chat_reasoning_replay = replay;
         self
@@ -573,7 +566,7 @@ impl OpenAiConnectionProfile {
         self.chat_reasoning_output
     }
 
-    /// Opt-in assistant-history field for plaintext Chat reasoning replay.
+    /// Configured plaintext reasoning replay field.
     pub const fn chat_reasoning_replay(&self) -> OpenAiChatReasoningReplay {
         self.chat_reasoning_replay
     }

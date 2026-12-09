@@ -71,9 +71,8 @@ pub struct ReasoningAwareDelta {
     pub inner: ChatCompletionStreamResponseDelta,
 }
 
-/// The single system message text for the request.
-///
-/// `request.system` wins; otherwise the first `Role::System` message is used.
+/// System text for the request. `request.system` takes precedence over the
+/// first `Role::System` message.
 fn resolve_system_text(request: &CompletionRequest) -> Option<String> {
     request
         .system
@@ -92,7 +91,6 @@ fn resolve_system_text(request: &CompletionRequest) -> Option<String> {
         })
 }
 
-/// Visible text blocks joined by a caller-selected separator.
 fn joined_visible_text(content: &[ContentBlock], separator: &str) -> String {
     content
         .iter()
@@ -110,16 +108,13 @@ fn joined_visible_text(content: &[ContentBlock], separator: &str) -> String {
         .join(separator)
 }
 
-/// Visible answer text as the caller observed it, with no inserted separator.
 fn visible_text(content: &[ContentBlock]) -> String {
     joined_visible_text(content, "")
 }
 
-/// Plaintext thinking text in original block order.
-///
-/// Signed thinking contributes only its text; its signature is not plaintext
-/// reasoning and is never emitted. Redacted, opaque, and encrypted reasoning
-/// carry no plaintext and are skipped.
+/// Plaintext thinking text in block order. Signed thinking contributes only
+/// its text, because its signature is not plaintext reasoning and is never
+/// replayed.
 fn plaintext_reasoning(content: &[ContentBlock]) -> String {
     let mut reasoning = String::new();
     for block in content {
@@ -138,7 +133,6 @@ fn plaintext_reasoning(content: &[ContentBlock]) -> String {
     reasoning
 }
 
-/// OpenAI Chat `tool_calls` array for one assistant message.
 fn tool_calls_json(content: &[ContentBlock]) -> Vec<JsonValue> {
     content
         .iter()
@@ -361,13 +355,9 @@ impl OpenAiProvider {
         Ok(messages)
     }
 
-    /// Build assistant-history messages for opt-in plaintext reasoning replay.
+    /// Assistant history with plaintext reasoning in the selected replay field.
     ///
-    /// `content` carries only visible answer text. Plaintext thinking is
-    /// concatenated in block order into the selected `reasoning` or
-    /// `reasoning_content` field. Opaque, redacted, and encrypted reasoning is
-    /// never serialized. Tool-only turns omit `content`, and tool results keep
-    /// their existing role/tool_call_id shape.
+    /// Opaque, redacted, and encrypted reasoning is never serialized.
     fn build_messages_value(
         &self,
         request: &CompletionRequest,
@@ -470,8 +460,6 @@ impl OpenAiProvider {
     /// Build the typed Chat Completions request, enforcing the profile's
     /// model and capability contract.
     ///
-    /// This is the default message shape. [`Self::build_chat_request_body`]
-    /// serializes it and applies the opt-in plaintext replay history shape.
     /// Separate from [`Self::complete_stream_chat`] so tests can pin the
     /// default wire shape and so the request-time validation seam is single.
     fn build_chat_request(
@@ -559,7 +547,7 @@ impl OpenAiProvider {
             })
     }
 
-    /// Build the wire body, replacing only the assistant-history shape when
+    /// Serialize the Chat request, replacing the assistant history when
     /// plaintext reasoning replay is opted in.
     fn build_chat_request_body(
         &self,
@@ -605,9 +593,8 @@ impl OpenAiProvider {
             // into `CreateChatCompletionStreamResponse`, whose delta struct
             // has no `reasoning_content` field, and serde would silently
             // drop it. `create_stream_byot` deserializes into
-            // [`ReasoningAwareChunk`] instead; the request body retains the
-            // spec shape and optionally carries the opted-in plaintext
-            // assistant-history field.
+            // [`ReasoningAwareChunk`] instead; the body keeps the Chat request
+            // shape.
             let stream = self
                 .client
                 .chat()
@@ -641,7 +628,7 @@ impl OpenAiProvider {
     }
 }
 
-/// One contiguous Chat content run in first-seen order.
+/// One contiguous run of Chat text, thinking, or tool deltas.
 struct Run {
     kind: RunKind,
     text: String,
@@ -730,11 +717,11 @@ struct StreamState {
     model: Option<ModelId>,
     stop_reason: Option<StopReason>,
     usage: Option<TokenUsage>,
-    /// Content runs in first-seen/start order.
+    /// Content runs in the order they started.
     runs: Vec<Run>,
     current_text_run: Option<usize>,
     current_thinking_run: Option<usize>,
-    /// Provider tool index to its first-seen run.
+    /// Provider tool index to its run index.
     tool_runs: HashMap<usize, usize>,
     started: bool,
     /// Preferred Chat reasoning output field for this connection.
@@ -749,9 +736,9 @@ impl StreamState {
     ) -> usize {
         let index = self.runs.len();
         self.runs.push(Run::new(kind));
-        // Tool runs reserve their ordinal at first sight but wait to emit a
-        // live start until id and name are known, so Start and ToolUseStart
-        // stay adjacent.
+        // A tool run takes its index immediately but waits to emit a live
+        // start until id and name are known, so Start and ToolUseStart stay
+        // adjacent.
         if !matches!(kind, RunKind::Tool) {
             let block_type = kind.block_type();
             self.runs[index].live_started = true;
@@ -807,8 +794,8 @@ impl StreamState {
         provider_index: usize,
         events: &mut Vec<Result<StreamEvent, StreamError>>,
     ) -> usize {
-        // A tool event ends the current text/thinking run, so a later text or
-        // thinking delta starts a new run in first-seen order.
+        // A tool event ends the current text or thinking run, so block order
+        // matches delta arrival order.
         self.end_text_thinking_runs(events);
         if let Some(index) = self.tool_runs.get(&provider_index) {
             return *index;
@@ -818,7 +805,6 @@ impl StreamState {
         index
     }
 
-    /// Emit `ToolUseStart` once, then drain any buffered argument fragments.
     fn emit_tool_live(
         &mut self,
         run_index: usize,
@@ -854,16 +840,14 @@ impl StreamState {
     }
 }
 
-/// Finalize a clean Chat stream as authoritative indexed blocks.
-///
-/// This runs for both a normal `finish_reason` and an accepted `[DONE]`/clean
-/// EOF. The adapter calls it only after the inner stream ends without a
-/// transport error or cancellation.
+/// Finalize a clean Chat stream as authoritative indexed blocks. The adapter
+/// calls this only after the inner stream ends without an error or
+/// cancellation.
 fn finalize_chat_stream(state: &StreamState) -> Vec<Result<StreamEvent, StreamError>> {
     let mut events = Vec::new();
 
-    // Close the live lifecycle in run order before replacing it with the
-    // authoritative block sequence.
+    // Close each live block in run order before emitting the authoritative
+    // sequence.
     for (index, run) in state.runs.iter().enumerate() {
         if run.live_started && !run.live_stopped {
             events.push(Ok(StreamEvent::ContentBlockStop { index }));
@@ -999,8 +983,7 @@ fn parse_openai_chunk(
             }
         }
 
-        // Record the terminal reason for the clean-EOF finalizer. Finalization
-        // itself runs only after the inner stream ends cleanly.
+        // Record the terminal reason. Finalization runs only after a clean end.
         if let Some(ref reason) = choice.finish_reason {
             #[allow(
                 unreachable_patterns,
@@ -1593,9 +1576,7 @@ mod tests {
         );
     }
 
-    /// With replay disabled, the value sent to `create_stream_byot` is the
-    /// same JSON as the typed request. This keeps the default wire body
-    /// unchanged for existing callers.
+    /// With replay disabled, the wire body equals the typed request.
     #[test]
     fn chat_request_body_default_matches_the_typed_request() {
         let provider = chat_provider(

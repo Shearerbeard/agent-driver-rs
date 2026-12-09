@@ -2,48 +2,31 @@
 //! path.
 //!
 //! The tests drive the production `OpenAiProvider` against a loopback TCP
-//! fixture, observe the public stream one event at a time, collect the
-//! authoritative response, serialize caller history, and inspect the JSON the
-//! adapter sends on the next turn. No hosted inference or credentials are
-//! involved.
+//! fixture. They inspect the observed stream and the JSON sent on the next
+//! turn. No hosted inference or credentials are involved.
 //!
-//! Endpoint field support and outbound-history statements are taken from
-//! vendor documentation on 2026-12-08:
+//! Endpoint field support follows vendor documentation:
 //!
-//! - OpenRouter Chat Completions supports a plaintext `reasoning` field and a
-//!   structured `reasoning_details` field. This unit covers the plaintext
-//!   field only; structured details remain separate. OpenRouter documents
-//!   `message.reasoning` or `message.reasoning_details` for preserving
-//!   reasoning across turns. `OpenAiChatReasoningReplay::Reasoning` opts in to
-//!   sending plaintext `message.reasoning`; the default sends ordinary Chat
-//!   `content`/`tool_calls` only. The fixture uses the plaintext alias shape
-//!   the adapter supports; it does not claim the structured streaming shape.
+//! - OpenRouter accepts plaintext `message.reasoning` in history and also
+//!   defines a structured `reasoning_details` field. These tests cover the
+//!   plaintext field only.
 //!   <https://openrouter.ai/docs/guides/best-practices/reasoning-tokens>
-//! - Baseten documents reasoning in `message.reasoning_content`. Its published
-//!   streaming delta schema lists only `content` and `tool_calls`, so the
-//!   fixture exercises the adapter's tolerant `reasoning_content` delta parse;
-//!   it does not claim a Baseten streaming-field contract. Beam's history
-//!   contract requires `reasoning_content` on prior assistant messages and
-//!   returns HTTP 400 when it is missing.
-//!   `OpenAiChatReasoningReplay::ReasoningContent` opts in to sending
-//!   plaintext assistant-history `reasoning_content`; the default does not.
+//! - Baseten documents `message.reasoning_content`, and Beam rejects a
+//!   history turn that omits it with HTTP 400. Baseten's published streaming
+//!   delta schema omits the field, so the fixture exercises the adapter's
+//!   tolerant parse rather than a Baseten streaming contract.
 //!   <https://docs.baseten.co/inference/model-apis/reasoning>
-//! - Fireworks returns `reasoning_content` in the message and in streaming
-//!   deltas. Its interleaved-thinking contract documents passing
-//!   `reasoning_content` back on prior assistant messages.
-//!   `OpenAiChatReasoningReplay::ReasoningContent` opts in to that plaintext
-//!   history field; the default does not.
+//! - Fireworks returns `reasoning_content` in responses and streaming deltas,
+//!   and its interleaved-thinking contract accepts it on prior assistant
+//!   messages.
 //!   <https://docs.fireworks.ai/guides/reasoning>
-//! - `llama-server` returns `reasoning_content` with
-//!   `--reasoning-format deepseek` and supports reasoning input in history.
-//!   `OpenAiChatReasoningReplay::ReasoningContent` opts in to the plaintext
-//!   history field; the default does not.
+//! - llama.cpp's `llama-server` returns `reasoning_content` with
+//!   `--reasoning-format deepseek` and accepts it in history.
 //!   <https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md>
 //!
-//! The fixtures below are inbound endpoint-shaped chunks for the field each
-//! endpoint documents. The outbound assertions inspect the JSON this adapter
-//! actually sends for the default and the opt-in plaintext replay setting;
-//! they are not claims about structured or opaque replay.
+//! The fixtures are inbound chunks for the field each endpoint documents. The
+//! outbound assertions cover the default and plaintext replay settings only,
+//! not structured or opaque replay.
 
 #![cfg(feature = "openai")]
 
@@ -79,9 +62,8 @@ mod tests {
 
     const FIXTURE_MODEL: &str = "offline-chat-fixture";
 
-    // Endpoint-shaped inbound SSE. The model names inside the chunks are the
-    // vendor-style names; the provider pin is `FIXTURE_MODEL` and is
-    // independent of provider-reported model metadata.
+    // Endpoint-shaped inbound SSE. Chunk model names are vendor-style. The
+    // provider pin is `FIXTURE_MODEL`, independent of the chunk model.
     const OPENROUTER_SSE: &str = include_str!("fixtures/compatible_chat/openrouter.sse");
     const BASETEN_SSE: &str = include_str!("fixtures/compatible_chat/baseten.sse");
     const FIREWORKS_SSE: &str = include_str!("fixtures/compatible_chat/fireworks.sse");
@@ -134,7 +116,7 @@ mod tests {
         )
     }
 
-    /// One streamed Chat chunk. `delta` is the raw `delta` object.
+    /// One streamed Chat chunk with a raw `delta` object.
     fn chunk(delta: JsonValue, finish_reason: Option<&str>) -> String {
         let value = json!({
             "id": "chatcmpl-fixture",
@@ -298,10 +280,7 @@ mod tests {
         }
     }
 
-    /// Observe every event while the same handle collects the authoritative
-    /// response. `inspect` runs as `collect` polls one event at a time, so this
-    /// is the Epoch consumer shape: live observation and one collected turn in
-    /// the same pass.
+    /// Observe every event while the same handle collects the response.
     async fn tee_and_collect(handle: StreamHandle) -> Result<ObservedStream, StreamError> {
         let correlation_id = handle.correlation_id();
         let cancellation = handle.cancellation_token().clone();
@@ -522,8 +501,8 @@ mod tests {
         );
     }
 
-    /// Interleaving is not limited to one reasoning block followed by one text
-    /// block. The collected response must follow the order the deltas arrived.
+    /// Reasoning and text may interleave. The collected response must follow
+    /// arrival order.
     #[tokio::test]
     async fn interleaved_reasoning_and_text_preserve_arrival_order() {
         let server = loopback(vec![sse_response(vec![

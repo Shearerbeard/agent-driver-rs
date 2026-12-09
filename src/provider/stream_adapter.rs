@@ -213,15 +213,12 @@ where
     })
 }
 
-/// Create a cancellation-aware buffered stream with multiple final events.
+/// Create a cancellation-aware buffered stream with several final events.
 ///
-/// This is the [`buffered_sdk_stream`] shape, except `end_events` may return
-/// several events on a clean end. It is used by the Chat path to emit
-/// authoritative `BlockComplete` blocks and `Completed` together.
-///
-/// A parse error or inner-stream error marks the stream failed. After a
-/// failure, EOF does not call `end_events`, so a transport error or
-/// cancellation cannot be converted into a successful terminal sequence.
+/// This is [`buffered_sdk_stream`] with `end_events` allowed to return more
+/// than one event on a clean end. After a parse error or cancellation,
+/// `end_events` is never called, so neither can produce a successful terminal
+/// sequence.
 pub fn buffered_sdk_stream_with_final<Inner, Item, State, F, E>(
     inner: Inner,
     cancellation: CancellationToken,

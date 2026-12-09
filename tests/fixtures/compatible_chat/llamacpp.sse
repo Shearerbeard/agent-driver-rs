@@ -1,0 +1,10 @@
+data: {"id":"chatcmpl-llamacpp","object":"chat.completion.chunk","created":0,"model":"llamacpp/fixture","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"LLAMACPP-PLAN"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-llamacpp","object":"chat.completion.chunk","created":0,"model":"llamacpp/fixture","choices":[{"index":0,"delta":{"content":"LLAMACPP-"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-llamacpp","object":"chat.completion.chunk","created":0,"model":"llamacpp/fixture","choices":[{"index":0,"delta":{"content":"ANSWER"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-llamacpp","object":"chat.completion.chunk","created":0,"model":"llamacpp/fixture","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+

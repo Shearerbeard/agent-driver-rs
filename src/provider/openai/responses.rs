@@ -2189,6 +2189,7 @@ mod tests {
             reasoning: None,
             structured_output: false,
             chat_reasoning_output: crate::config::OpenAiChatReasoningOutput::None,
+            chat_reasoning_replay: Default::default(),
             custom_capabilities: None,
         })
         .unwrap();
@@ -2222,6 +2223,7 @@ mod tests {
             }),
             structured_output: false,
             chat_reasoning_output: crate::config::OpenAiChatReasoningOutput::None,
+            chat_reasoning_replay: Default::default(),
             custom_capabilities: None,
         };
         let provider = OpenAiProvider::new(config).unwrap();
@@ -2381,6 +2383,7 @@ mod tests {
             }),
             structured_output: false,
             chat_reasoning_output: crate::config::OpenAiChatReasoningOutput::None,
+            chat_reasoning_replay: Default::default(),
             custom_capabilities: Some(crate::config::CustomModelCapabilities::new(
                 false, true, true,
             )),

@@ -4,6 +4,20 @@ Notable project changes are recorded here for humans and cold agents. This file
 is intentionally high level; implementation detail stays in ADRs, PRs, and
 commit history.
 
+## [Unreleased]
+
+- Added opt-in Chat assistant-history plaintext reasoning replay through
+  `OpenAiConfig::chat_reasoning_replay` /
+  `OPENAI_CHAT_REASONING_REPLAY`. `reasoning` targets OpenRouter;
+  `reasoning_content` targets Baseten, Fireworks, and llama.cpp. The setting
+  is independent of the inbound output field and generation configuration.
+  When enabled, `content` carries only visible answer text, plaintext thinking
+  is concatenated in block order, and opaque/redacted/encrypted/structured
+  reasoning is not sent. The default `none` keeps the existing
+  reasoning-plus-answer content flattening. Programmatic `OpenAiConfig`
+  literals need the new `chat_reasoning_replay` field; serde input without it
+  defaults to `none`.
+
 ## [0.2.1] - 2026-12-02
 
 - Fixed native OpenRouter plaintext reasoning capture and assistant replay.

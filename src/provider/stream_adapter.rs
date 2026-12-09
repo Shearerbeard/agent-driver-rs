@@ -213,10 +213,97 @@ where
     })
 }
 
+/// Create a cancellation-aware buffered stream with several final events.
+///
+/// This is [`buffered_sdk_stream`] with `end_events` allowed to return more
+/// than one event on a clean end. After a parse error or cancellation,
+/// `end_events` is never called, so neither can produce a successful terminal
+/// sequence.
+pub fn buffered_sdk_stream_with_final<Inner, Item, State, F, E>(
+    inner: Inner,
+    cancellation: CancellationToken,
+    initial_state: State,
+    parse_fn: F,
+    end_events: E,
+) -> impl Stream<Item = Result<StreamEvent, StreamError>>
+where
+    Inner: Stream<Item = Item> + Send + Unpin + 'static,
+    State: Send + 'static,
+    F: Fn(Item, &mut State) -> Vec<Result<StreamEvent, StreamError>> + Send + 'static,
+    E: Fn(&State) -> Vec<Result<StreamEvent, StreamError>> + Send + 'static,
+{
+    struct SdkState<S, I> {
+        inner: I,
+        cancellation: CancellationToken,
+        state: S,
+        pending: VecDeque<Result<StreamEvent, StreamError>>,
+        ended: bool,
+        failed: bool,
+    }
+
+    let sdk = SdkState {
+        inner,
+        cancellation,
+        state: initial_state,
+        pending: VecDeque::new(),
+        ended: false,
+        failed: false,
+    };
+
+    futures::stream::unfold(
+        (sdk, parse_fn, end_events),
+        |(mut s, parse, end)| async move {
+            loop {
+                // Drain buffered events first.
+                if let Some(event) = s.pending.pop_front() {
+                    return Some((event, (s, parse, end)));
+                }
+                if s.ended {
+                    return None;
+                }
+                if s.cancellation.is_cancelled() {
+                    return None;
+                }
+
+                tokio::select! {
+                    biased;
+
+                    _ = s.cancellation.cancelled() => {
+                        return None;
+                    }
+
+                    item = s.inner.next() => {
+                        match item {
+                            Some(raw) => {
+                                let events = parse(raw, &mut s.state);
+                                if events.iter().any(Result::is_err) {
+                                    s.failed = true;
+                                }
+                                if events.is_empty() {
+                                    continue;
+                                }
+                                s.pending.extend(events);
+                            }
+                            None => {
+                                s.ended = true;
+                                if s.failed {
+                                    return None;
+                                }
+                                s.pending.extend(end(&s.state));
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::streaming::{CompletionMetadata, ContentBlockType, StreamDelta};
+    use crate::types::ContentBlock;
 
     #[tokio::test]
     async fn sdk_stream_emits_events_and_on_end() {
@@ -369,5 +456,73 @@ mod tests {
         let events: Vec<_> = stream.collect().await;
         assert_eq!(events.len(), 3); // "a", "b", Completed
         assert!(matches!(&events[2], Ok(StreamEvent::Completed { .. })));
+    }
+
+    #[tokio::test]
+    async fn sdk_stream_with_final_emits_multiple_end_events() {
+        let inner = futures::stream::iter(vec!["chunk"]);
+        let cancel = CancellationToken::new();
+
+        let stream = buffered_sdk_stream_with_final(
+            inner,
+            cancel,
+            (),
+            |_item: &str, _: &mut ()| {
+                vec![Ok(StreamEvent::Delta(StreamDelta::TextDelta {
+                    text: "x".to_owned(),
+                }))]
+            },
+            |_state| {
+                vec![
+                    Ok(StreamEvent::BlockComplete {
+                        index: 0,
+                        block: ContentBlock::Text {
+                            text: "x".to_owned(),
+                        },
+                    }),
+                    Ok(StreamEvent::Completed {
+                        metadata: CompletionMetadata::default(),
+                    }),
+                ]
+            },
+        );
+
+        let events: Vec<_> = stream.collect().await;
+        assert_eq!(events.len(), 3, "delta, BlockComplete, and Completed");
+        assert!(matches!(
+            &events[1],
+            Ok(StreamEvent::BlockComplete { index: 0, .. })
+        ));
+        assert!(matches!(&events[2], Ok(StreamEvent::Completed { .. })));
+    }
+
+    #[tokio::test]
+    async fn sdk_stream_with_final_suppresses_end_after_error() {
+        let inner = futures::stream::iter(vec!["chunk"]);
+        let cancel = CancellationToken::new();
+
+        let stream = buffered_sdk_stream_with_final(
+            inner,
+            cancel,
+            (),
+            |_item: &str, _: &mut ()| {
+                vec![Err(StreamError::Deserialize {
+                    message: "bad chunk".to_owned(),
+                    raw_data: None,
+                })]
+            },
+            |_state| {
+                vec![Ok(StreamEvent::Completed {
+                    metadata: CompletionMetadata::default(),
+                })]
+            },
+        );
+
+        let events: Vec<_> = stream.collect().await;
+        assert_eq!(events.len(), 1, "no terminal event after an error");
+        assert!(matches!(
+            &events[0],
+            Err(StreamError::Deserialize { message, .. }) if message == "bad chunk"
+        ));
     }
 }

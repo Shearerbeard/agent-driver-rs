@@ -61,5 +61,10 @@ capabilities explicitly.
 Provider construction validates the public `OpenAiConfig` struct.
 Request-specific options are checked when the request is built. Changing
 the config fields breaks downstream literals written for 0.1.0. Unknown
-request-side reasoning dialects and third-party reasoning replay remain
-unsupported; the specs state the tests required before either is claimed.
+request-side reasoning dialects remain unsupported. An approved follow-up
+adds an opt-in `chat_reasoning_replay` setting for plaintext Chat
+assistant-history replay (`reasoning` for OpenRouter, `reasoning_content` for
+Baseten, Fireworks, and llama.cpp). It remains off by default and does not
+change the default output convention. Structured and opaque reasoning replay
+remain unsupported; the specs state the tests required before either is
+claimed.

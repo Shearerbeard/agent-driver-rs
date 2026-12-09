@@ -1,0 +1,10 @@
+data: {"id":"chatcmpl-openrouter","object":"chat.completion.chunk","created":0,"model":"openrouter/fixture","choices":[{"index":0,"delta":{"role":"assistant","reasoning":"OPENROUTER-PLAN"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-openrouter","object":"chat.completion.chunk","created":0,"model":"openrouter/fixture","choices":[{"index":0,"delta":{"content":"OPENROUTER-"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-openrouter","object":"chat.completion.chunk","created":0,"model":"openrouter/fixture","choices":[{"index":0,"delta":{"content":"ANSWER"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-openrouter","object":"chat.completion.chunk","created":0,"model":"openrouter/fixture","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+

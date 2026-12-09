@@ -82,6 +82,47 @@ impl std::str::FromStr for OpenAiChatReasoningOutput {
     }
 }
 
+/// Assistant-history field for plaintext Chat reasoning replay.
+///
+/// The setting is opt-in and independent of [`OpenAiChatReasoningOutput`],
+/// which selects the streamed field. [`Self::None`] sends no reasoning field
+/// and leaves thinking text inside `content`.
+///
+/// [`Self::Reasoning`] sends concatenated plaintext thinking in `reasoning`
+/// (OpenRouter). [`Self::ReasoningContent`] sends it in `reasoning_content`
+/// (Baseten, Fireworks, llama.cpp).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum OpenAiChatReasoningReplay {
+    /// Send no reasoning field.
+    #[default]
+    None,
+    /// Send plaintext thinking in the assistant message's `reasoning` field.
+    Reasoning,
+    /// Send plaintext thinking in the assistant message's `reasoning_content`
+    /// field.
+    ReasoningContent,
+}
+
+impl std::str::FromStr for OpenAiChatReasoningReplay {
+    type Err = ConfigError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "none" => Ok(Self::None),
+            "reasoning" => Ok(Self::Reasoning),
+            "reasoning_content" => Ok(Self::ReasoningContent),
+            other => Err(ConfigError::InvalidValue {
+                field: "chat_reasoning_replay".to_owned(),
+                reason: format!(
+                    "unknown Chat reasoning replay {other:?}; expected \"none\", \"reasoning\", or \"reasoning_content\""
+                ),
+            }),
+        }
+    }
+}
+
 /// OpenAI API configuration
 ///
 /// # Invariants
@@ -91,7 +132,8 @@ impl std::str::FromStr for OpenAiChatReasoningOutput {
 /// configuration is parsed into an [`OpenAiConnectionProfile`] by
 /// [`OpenAiProvider::new`](crate::provider::OpenAiProvider::new).
 ///
-/// - `chat_reasoning_output` is only valid for [`OpenAiApi::ChatCompletions`].
+/// - `chat_reasoning_output` and `chat_reasoning_replay` are only valid for
+///   [`OpenAiApi::ChatCompletions`].
 /// - `custom_capabilities` is required when `model` is [`OpenAiModel::Custom`]
 ///   and forbidden for well-known models.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -131,6 +173,10 @@ pub struct OpenAiConfig {
     /// Preferred Chat Completions reasoning output field.
     #[serde(default)]
     pub chat_reasoning_output: OpenAiChatReasoningOutput,
+
+    /// Assistant-history field for plaintext Chat reasoning replay.
+    #[serde(default)]
+    pub chat_reasoning_replay: OpenAiChatReasoningReplay,
 
     /// Explicit capability declaration for a custom model.
     ///
@@ -184,6 +230,7 @@ pub struct CustomOpenAiConfigBuilder {
     model: String,
     max_tokens: MaxTokens,
     capabilities: CustomModelCapabilities,
+    chat_reasoning_replay: OpenAiChatReasoningReplay,
 }
 
 impl CustomOpenAiConfigBuilder {
@@ -199,6 +246,12 @@ impl CustomOpenAiConfigBuilder {
         self
     }
 
+    /// Set the assistant-history field for plaintext reasoning replay.
+    pub fn with_chat_reasoning_replay(mut self, replay: OpenAiChatReasoningReplay) -> Self {
+        self.chat_reasoning_replay = replay;
+        self
+    }
+
     /// Produce the configuration.
     pub fn build(self) -> OpenAiConfig {
         OpenAiConfig {
@@ -211,6 +264,7 @@ impl CustomOpenAiConfigBuilder {
             reasoning: None,
             structured_output: false,
             chat_reasoning_output: OpenAiChatReasoningOutput::None,
+            chat_reasoning_replay: self.chat_reasoning_replay,
             custom_capabilities: Some(self.capabilities),
         }
     }
@@ -376,15 +430,16 @@ pub enum ReasoningSummary {
 /// This is the narrow, invariant-protecting view of [`OpenAiConfig`].
 /// It is composed once in [`OpenAiProvider::new`](crate::provider::OpenAiProvider::new)
 /// and consumed by request builders. The profile keeps cross-field
-/// invariants private: a Chat-only output field cannot be selected for
-/// Responses, custom models must declare explicit capabilities, and
-/// malformed base URLs are rejected without path guessing.
+/// invariants private: Chat-only output/replay fields cannot be selected for
+/// Responses, custom models must declare explicit capabilities, and malformed
+/// base URLs are rejected without path guessing.
 #[derive(Debug, Clone)]
 pub(crate) struct OpenAiConnectionProfile {
     api: OpenAiApi,
     model_id: String,
     capabilities: ModelCapabilities,
     chat_reasoning_output: OpenAiChatReasoningOutput,
+    chat_reasoning_replay: OpenAiChatReasoningReplay,
     base_url: Option<String>,
     reasoning: Option<ReasoningConfig>,
 }
@@ -430,6 +485,16 @@ impl OpenAiConnectionProfile {
             });
         }
 
+        if config.api == OpenAiApi::Responses
+            && config.chat_reasoning_replay != OpenAiChatReasoningReplay::None
+        {
+            return Err(ConfigError::InvalidValue {
+                field: "chat_reasoning_replay".to_owned(),
+                reason: "Chat reasoning replay field cannot be selected for the Responses API"
+                    .into(),
+            });
+        }
+
         if config.temperature.is_some() && !capabilities.supports_temperature {
             return Err(ConfigError::InvalidValue {
                 field: "temperature".to_owned(),
@@ -465,6 +530,7 @@ impl OpenAiConnectionProfile {
             model_id,
             capabilities,
             chat_reasoning_output: config.chat_reasoning_output,
+            chat_reasoning_replay: config.chat_reasoning_replay,
             base_url: config.base_url.clone(),
             reasoning: config.reasoning.clone(),
         })
@@ -498,6 +564,11 @@ impl OpenAiConnectionProfile {
     /// Preferred Chat Completions reasoning output field.
     pub const fn chat_reasoning_output(&self) -> OpenAiChatReasoningOutput {
         self.chat_reasoning_output
+    }
+
+    /// Configured plaintext reasoning replay field.
+    pub const fn chat_reasoning_replay(&self) -> OpenAiChatReasoningReplay {
+        self.chat_reasoning_replay
     }
 
     /// Configured base URL, if any.
@@ -618,6 +689,7 @@ impl OpenAiConfig {
             model: model.into(),
             max_tokens,
             capabilities,
+            chat_reasoning_replay: OpenAiChatReasoningReplay::None,
         }
     }
 
@@ -646,6 +718,12 @@ impl OpenAiConfig {
         let chat_reasoning_output = match std::env::var("OPENAI_CHAT_REASONING_OUTPUT") {
             Ok(v) => v.trim().parse::<OpenAiChatReasoningOutput>()?,
             Err(std::env::VarError::NotPresent) => OpenAiChatReasoningOutput::default(),
+            Err(e) => return Err(ConfigError::from(e)),
+        };
+
+        let chat_reasoning_replay = match std::env::var("OPENAI_CHAT_REASONING_REPLAY") {
+            Ok(v) => v.trim().parse::<OpenAiChatReasoningReplay>()?,
+            Err(std::env::VarError::NotPresent) => OpenAiChatReasoningReplay::default(),
             Err(e) => return Err(ConfigError::from(e)),
         };
 
@@ -691,6 +769,7 @@ impl OpenAiConfig {
             reasoning,
             structured_output: false,
             chat_reasoning_output,
+            chat_reasoning_replay,
             custom_capabilities,
         })
     }
@@ -807,6 +886,7 @@ mod tests {
             reasoning: None,
             structured_output: false,
             chat_reasoning_output: OpenAiChatReasoningOutput::None,
+            chat_reasoning_replay: OpenAiChatReasoningReplay::None,
             custom_capabilities: None,
         }
     }
@@ -822,6 +902,7 @@ mod tests {
             reasoning: None,
             structured_output: false,
             chat_reasoning_output: OpenAiChatReasoningOutput::None,
+            chat_reasoning_replay: OpenAiChatReasoningReplay::None,
             custom_capabilities: Some(capabilities),
         }
     }
@@ -949,6 +1030,106 @@ mod tests {
             let parsed: OpenAiChatReasoningOutput = serde_json::from_str(&json).unwrap();
             assert_eq!(parsed, value);
         }
+    }
+
+    #[test]
+    fn chat_reasoning_replay_defaults_to_none() {
+        assert_eq!(
+            OpenAiChatReasoningReplay::default(),
+            OpenAiChatReasoningReplay::None
+        );
+    }
+
+    #[test]
+    fn chat_reasoning_replay_from_str_accepts_values() {
+        assert_eq!(
+            "none".parse::<OpenAiChatReasoningReplay>().unwrap(),
+            OpenAiChatReasoningReplay::None
+        );
+        assert_eq!(
+            "reasoning".parse::<OpenAiChatReasoningReplay>().unwrap(),
+            OpenAiChatReasoningReplay::Reasoning
+        );
+        assert_eq!(
+            "reasoning_content"
+                .parse::<OpenAiChatReasoningReplay>()
+                .unwrap(),
+            OpenAiChatReasoningReplay::ReasoningContent
+        );
+    }
+
+    #[test]
+    fn chat_reasoning_replay_from_str_rejects_unknown() {
+        let err = "reasoningContent"
+            .parse::<OpenAiChatReasoningReplay>()
+            .unwrap_err();
+        assert!(err.to_string().contains("reasoning_content"));
+    }
+
+    #[test]
+    fn chat_reasoning_replay_serde_round_trips() {
+        for value in [
+            OpenAiChatReasoningReplay::None,
+            OpenAiChatReasoningReplay::Reasoning,
+            OpenAiChatReasoningReplay::ReasoningContent,
+        ] {
+            let json = serde_json::to_string(&value).unwrap();
+            let parsed: OpenAiChatReasoningReplay = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, value);
+        }
+    }
+
+    #[test]
+    fn absent_chat_reasoning_replay_deserializes_to_none() {
+        let config: OpenAiConfig = serde_json::from_str(
+            "{\"api_key\": \"k\", \"model\": \"gpt-4o\", \"max_tokens\": 1024}",
+        )
+        .expect("config without a replay field deserializes");
+        assert_eq!(
+            config.chat_reasoning_replay,
+            OpenAiChatReasoningReplay::None
+        );
+    }
+
+    #[test]
+    fn profile_responses_rejects_chat_reasoning_replay() {
+        let mut config = gpt4o_config();
+        config.api = OpenAiApi::Responses;
+        config.chat_reasoning_replay = OpenAiChatReasoningReplay::Reasoning;
+        let err = OpenAiConnectionProfile::new(&config).unwrap_err();
+        assert!(err.to_string().contains("chat_reasoning_replay"));
+    }
+
+    #[test]
+    fn profile_chat_accepts_replay_independently_of_output() {
+        let mut config = gpt4o_config();
+        config.chat_reasoning_output = OpenAiChatReasoningOutput::ReasoningContent;
+        config.chat_reasoning_replay = OpenAiChatReasoningReplay::Reasoning;
+        let profile = OpenAiConnectionProfile::new(&config).unwrap();
+        assert_eq!(
+            profile.chat_reasoning_replay(),
+            OpenAiChatReasoningReplay::Reasoning
+        );
+        assert_eq!(
+            profile.chat_reasoning_output(),
+            OpenAiChatReasoningOutput::ReasoningContent
+        );
+    }
+
+    #[test]
+    fn custom_builder_sets_chat_reasoning_replay() {
+        let config = OpenAiConfig::custom(
+            ApiKey::new("k").unwrap(),
+            "org/local-llm",
+            MaxTokens::new(128).unwrap(),
+            CustomModelCapabilities::new(true, false, true),
+        )
+        .with_chat_reasoning_replay(OpenAiChatReasoningReplay::ReasoningContent)
+        .build();
+        assert_eq!(
+            config.chat_reasoning_replay,
+            OpenAiChatReasoningReplay::ReasoningContent
+        );
     }
 
     #[test]

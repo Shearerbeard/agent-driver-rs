@@ -18,6 +18,10 @@ reasoning replay, implement every compatible endpoint's request dialect, or
 rework shared stream collection. OpenRouter remains a separate provider; the
 OpenAI-compatible base URL may still point at an OpenRouter-compatible server.
 
+A later approved follow-up adds opt-in plaintext Chat assistant-history replay
+through `chat_reasoning_replay`. It does not change this PR's default contract
+or claim structured/opaque replay.
+
 ## Type and seam contract
 
 - Keep `ProviderConfig` and the `Provider` trait unchanged. `OpenAiApi` selects
@@ -54,6 +58,13 @@ OpenAI-compatible base URL may still point at an OpenRouter-compatible server.
   `none`). Unknown extension fields remain tolerated. Native Responses uses
   its existing `ReasoningConfig` and encrypted item replay; no new encrypted
   content type is needed because PR #4 already introduces it.
+- Chat's assistant-history replay is opt-in and independent of the output
+  convention. `chat_reasoning_replay` selects `reasoning` (OpenRouter) or
+  `reasoning_content` (Baseten, Fireworks, llama.cpp); `none` preserves the
+  existing reasoning-plus-answer content flattening. The opt-in path sends
+  only visible answer text in `content`, concatenates plaintext thinking in
+  block order, and does not send opaque, redacted, encrypted, or structured
+  reasoning. It is not a generation setting.
 <!-- vale ai-tells.ServesAsDodge = YES -->
 - Only send request-side reasoning effort where its wire parameter has been
   verified for the selected surface. Native Responses already sends effort.
@@ -78,6 +89,7 @@ OpenAI-compatible base URL may still point at an OpenRouter-compatible server.
 | Connection profile | One selected wire surface with its options | Chat-only output field on Responses |
 | Custom capabilities | Explicit claims for an endpoint/model pair | Capability inferred from an ID prefix |
 | Chat reasoning output | One preferred output field | Conflicting output-field preferences |
+| Chat reasoning replay | One selected assistant-history field | Structured/opaque replay or a Responses selection |
 
 The public-facing custom-capability type must hold validated values. The
 profile keeps the cross-field invariant private; `OpenAiConfig` remains a
@@ -87,7 +99,9 @@ deserializable input that `OpenAiProvider::new` parses into that profile.
 
 `OPENAI_API` remains `chat-completions` (default) or `responses`.
 `OPENAI_CHAT_REASONING_OUTPUT` is `none` (default), `reasoning_content`, or
-`reasoning`. A custom model must set all three explicit capability variables:
+`reasoning`. `OPENAI_CHAT_REASONING_REPLAY` is `none` (default), `reasoning`,
+or `reasoning_content`; it is independent of the output variable. A custom
+model must set all three explicit capability variables:
 `OPENAI_CUSTOM_TEMPERATURE`, `OPENAI_CUSTOM_REASONING`, and
 `OPENAI_CUSTOM_STREAMING`, each strictly `true` or `false`. Programmatic callers
 provide the equivalent typed declaration. No vendor name selects values

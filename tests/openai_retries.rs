@@ -34,6 +34,7 @@ mod tests {
             reasoning: None,
             structured_output: false,
             chat_reasoning_output: OpenAiChatReasoningOutput::default(),
+            chat_reasoning_replay: Default::default(),
             custom_capabilities: None,
         };
         let provider = OpenAiProvider::new(config).unwrap();

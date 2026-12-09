@@ -39,6 +39,9 @@ pub enum StreamDelta {
     /// thinking). Each delta is a whole value, not an incremental chunk.
     RedactedThinkingDelta { data: String },
 
+    /// Opaque reasoning payload with arbitrary bytes.
+    OpaqueReasoningDelta { data: Vec<u8> },
+
     /// A fully materialized reasoning item (OpenAI Responses encrypted
     /// reasoning). Atomic, not incremental: the whole replayable item
     /// arrives at once when the request asked for encrypted content.
@@ -143,6 +146,15 @@ struct PendingToolUse {
     input_json: String,
 }
 
+/// Pending redaction payload in its provider-native form.
+#[derive(Debug, Clone)]
+enum PendingRedactionPayload {
+    /// Provider text payload.
+    Text(String),
+    /// Provider byte payload.
+    Bytes(Vec<u8>),
+}
+
 /// Fully collected response from streaming.
 ///
 /// Built by accumulating [`StreamDelta`]s via [`apply_delta`](Self::apply_delta) and
@@ -170,9 +182,9 @@ pub struct CollectedResponse {
     /// Signature chunks for the current thinking block, concatenated in
     /// arrival order. Empty means the block is unsigned.
     pending_signature: String,
-    /// Opaque redacted-thinking payload for the current block. `Some` means
-    /// the block is redacted, even when the payload is empty.
-    pending_redacted: Option<String>,
+    /// Pending redaction payload for the current block. `Some` means the
+    /// block is redacted, even when the payload is empty.
+    pending_redaction: Option<Box<PendingRedactionPayload>>,
     /// Replayable reasoning items, buffered so the flushed order is
     /// deterministic (reasoning precedes its message content, matching
     /// how reasoning streams arrive before the answer).
@@ -245,7 +257,22 @@ impl CollectedResponse {
                 self.pending_signature.push_str(&signature);
             }
             StreamDelta::RedactedThinkingDelta { data } => {
-                self.pending_redacted = Some(data);
+                // A pending byte payload wins over later text.
+                if !matches!(
+                    self.pending_redaction.as_deref(),
+                    Some(PendingRedactionPayload::Bytes(_))
+                ) {
+                    self.pending_redaction = Some(Box::new(PendingRedactionPayload::Text(data)));
+                }
+            }
+            StreamDelta::OpaqueReasoningDelta { data } => {
+                if let Some(PendingRedactionPayload::Bytes(existing)) =
+                    self.pending_redaction.as_deref_mut()
+                {
+                    existing.extend_from_slice(&data);
+                } else {
+                    self.pending_redaction = Some(Box::new(PendingRedactionPayload::Bytes(data)));
+                }
             }
             StreamDelta::ReasoningItemDelta { id, encrypted } => {
                 // Atomic replayable reasoning item: buffered whole, and
@@ -287,14 +314,21 @@ impl CollectedResponse {
 
     /// Push the pending thinking-family block, if any.
     ///
-    /// A redacted payload wins over text, and a signature turns the block
-    /// into signed thinking even when its text is empty. Unsigned,
-    /// non-redacted text keeps the plain thinking block unchanged.
+    /// A pending redaction payload wins over text and signatures. A signature
+    /// turns the block into signed thinking even when its text is empty.
+    /// Unsigned, non-redacted text keeps the plain thinking block.
     fn push_pending_thinking(&mut self) {
-        if let Some(data) = self.pending_redacted.take() {
+        if let Some(payload) = self.pending_redaction.take() {
             self.pending_thinking.clear();
             self.pending_signature.clear();
-            self.content.push(ContentBlock::RedactedThinking { data });
+            match *payload {
+                PendingRedactionPayload::Text(data) => {
+                    self.content.push(ContentBlock::RedactedThinking { data });
+                }
+                PendingRedactionPayload::Bytes(data) => {
+                    self.content.push(ContentBlock::OpaqueReasoning { data });
+                }
+            }
         } else if !self.pending_signature.is_empty() {
             self.content.push(ContentBlock::SignedThinking {
                 text: std::mem::take(&mut self.pending_thinking),
@@ -343,6 +377,7 @@ impl CollectedResponse {
                 ContentBlock::Thinking { .. }
                 | ContentBlock::SignedThinking { .. }
                 | ContentBlock::RedactedThinking { .. }
+                | ContentBlock::OpaqueReasoning { .. }
                 | ContentBlock::EncryptedReasoning { .. }
                 | ContentBlock::ToolUse { .. }
                 | ContentBlock::ToolResult { .. } => None,
@@ -362,6 +397,7 @@ impl CollectedResponse {
                 }
                 ContentBlock::Text { .. }
                 | ContentBlock::RedactedThinking { .. }
+                | ContentBlock::OpaqueReasoning { .. }
                 | ContentBlock::EncryptedReasoning { .. }
                 | ContentBlock::ToolUse { .. }
                 | ContentBlock::ToolResult { .. } => None,
@@ -381,6 +417,7 @@ impl CollectedResponse {
                 | ContentBlock::Thinking { .. }
                 | ContentBlock::SignedThinking { .. }
                 | ContentBlock::RedactedThinking { .. }
+                | ContentBlock::OpaqueReasoning { .. }
                 | ContentBlock::EncryptedReasoning { .. }
                 | ContentBlock::ToolResult { .. } => None,
             })
@@ -425,6 +462,7 @@ impl CollectedResponse {
                 ContentBlock::Thinking { .. }
                 | ContentBlock::SignedThinking { .. }
                 | ContentBlock::RedactedThinking { .. }
+                | ContentBlock::OpaqueReasoning { .. }
                 | ContentBlock::EncryptedReasoning { .. }
                 | ContentBlock::ToolUse { .. }
                 | ContentBlock::ToolResult { .. } => new_content.push(block),
@@ -546,7 +584,7 @@ impl ResponseAccumulator {
         self.response.pending_text.clear();
         self.response.pending_thinking.clear();
         self.response.pending_signature.clear();
-        self.response.pending_redacted = None;
+        self.response.pending_redaction = None;
         self.response.pending_reasoning.clear();
         self.response.pending_tool_uses.clear();
         self.response.pending_tool_index = None;
@@ -855,6 +893,57 @@ mod tests {
         response.finalize_block(0, ContentBlockType::Thinking);
 
         assert_eq!(response.thinking(), "Let me think...");
+    }
+
+    #[test]
+    fn collected_response_joins_opaque_reasoning_chunks_into_one_block() {
+        let mut response = CollectedResponse::new();
+        response.apply_delta(StreamDelta::OpaqueReasoningDelta {
+            data: vec![0xff, 0x00],
+        });
+        response.apply_delta(StreamDelta::OpaqueReasoningDelta {
+            data: vec![0x80, 0xfe],
+        });
+        response.finalize_block(0, ContentBlockType::Thinking);
+
+        assert_eq!(
+            response.content,
+            vec![ContentBlock::OpaqueReasoning {
+                data: vec![0xff, 0x00, 0x80, 0xfe],
+            }],
+        );
+    }
+
+    #[test]
+    fn empty_redaction_payloads_remain_distinct() {
+        let mut text = CollectedResponse::new();
+        text.apply_delta(StreamDelta::RedactedThinkingDelta {
+            data: String::new(),
+        });
+        text.finalize_block(0, ContentBlockType::Thinking);
+        assert_eq!(
+            text.content,
+            vec![ContentBlock::RedactedThinking {
+                data: String::new(),
+            }],
+        );
+
+        let mut bytes = CollectedResponse::new();
+        bytes.apply_delta(StreamDelta::OpaqueReasoningDelta { data: Vec::new() });
+        bytes.finalize_block(0, ContentBlockType::Thinking);
+        assert_eq!(
+            bytes.content,
+            vec![ContentBlock::OpaqueReasoning { data: Vec::new() }],
+        );
+    }
+
+    #[test]
+    fn pending_redaction_does_not_grow_the_response() {
+        assert!(
+            std::mem::size_of::<Option<Box<PendingRedactionPayload>>>()
+                <= std::mem::size_of::<Option<String>>(),
+            "pending redaction must not grow CollectedResponse",
+        );
     }
 
     /// Verify that malformed/empty tool input JSON produces `{}` (empty object),

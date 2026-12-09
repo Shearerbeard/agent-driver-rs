@@ -211,9 +211,13 @@ pub enum ContentBlock {
     SignedThinking { text: String, signature: String },
 
     /// Opaque safety-flagged reasoning block (Anthropic redacted thinking).
-    /// Carries the provider's data verbatim so it can be replayed unchanged;
-    /// it has no human-readable text.
+    /// Carries the provider's data string verbatim; it has no human-readable
+    /// text.
     RedactedThinking { data: String },
+
+    /// Opaque provider reasoning payload with arbitrary bytes. Carries the
+    /// provider's block verbatim; it has no human-readable text.
+    OpaqueReasoning { data: Vec<u8> },
 
     /// Replayable reasoning payload (OpenAI Responses API). Carries the
     /// reasoning item id and its encrypted content so multi-turn
@@ -257,6 +261,7 @@ impl ContentBlock {
             Self::Thinking { .. }
             | Self::SignedThinking { .. }
             | Self::RedactedThinking { .. }
+            | Self::OpaqueReasoning { .. }
             | Self::EncryptedReasoning { .. }
             | Self::ToolUse { .. }
             | Self::ToolResult { .. } => None,
@@ -272,6 +277,7 @@ impl ContentBlock {
             | Self::Thinking { .. }
             | Self::SignedThinking { .. }
             | Self::RedactedThinking { .. }
+            | Self::OpaqueReasoning { .. }
             | Self::EncryptedReasoning { .. }
             | Self::ToolResult { .. } => None,
         }

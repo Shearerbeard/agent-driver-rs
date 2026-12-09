@@ -183,6 +183,8 @@ impl AnthropicProvider {
                 // OpenAI Responses replay token: no Anthropic wire
                 // equivalent, dropped rather than guessed at.
                 ContentBlock::EncryptedReasoning { .. } => None,
+                // Opaque Bedrock bytes have no Anthropic wire form.
+                ContentBlock::OpaqueReasoning { .. } => None,
                 ContentBlock::ToolResult {
                     tool_use_id,
                     content,

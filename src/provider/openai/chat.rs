@@ -99,6 +99,7 @@ impl OpenAiProvider {
                             ContentBlock::Thinking { .. }
                             | ContentBlock::SignedThinking { .. }
                             | ContentBlock::RedactedThinking { .. }
+                            | ContentBlock::OpaqueReasoning { .. }
                             | ContentBlock::EncryptedReasoning { .. }
                             | ContentBlock::ToolUse { .. }
                             | ContentBlock::ToolResult { .. } => None,
@@ -130,6 +131,7 @@ impl OpenAiProvider {
                             // keeps its existing flattening behavior.
                             ContentBlock::SignedThinking { text, .. } => Some(text.as_str()),
                             ContentBlock::RedactedThinking { .. }
+                            | ContentBlock::OpaqueReasoning { .. }
                             | ContentBlock::EncryptedReasoning { .. }
                             | ContentBlock::ToolUse { .. }
                             | ContentBlock::ToolResult { .. } => None,
@@ -149,6 +151,7 @@ impl OpenAiProvider {
                             | ContentBlock::Thinking { .. }
                             | ContentBlock::SignedThinking { .. }
                             | ContentBlock::RedactedThinking { .. }
+                            | ContentBlock::OpaqueReasoning { .. }
                             | ContentBlock::EncryptedReasoning { .. }
                             | ContentBlock::ToolResult { .. } => None,
                         })
@@ -259,6 +262,7 @@ impl OpenAiProvider {
                                 ContentBlock::Thinking { .. }
                                 | ContentBlock::SignedThinking { .. }
                                 | ContentBlock::RedactedThinking { .. }
+                                | ContentBlock::OpaqueReasoning { .. }
                                 | ContentBlock::EncryptedReasoning { .. }
                                 | ContentBlock::ToolUse { .. }
                                 | ContentBlock::ToolResult { .. } => None,

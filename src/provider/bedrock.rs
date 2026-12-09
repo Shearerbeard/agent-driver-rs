@@ -8,7 +8,7 @@
 //! - Parsing `ConverseStreamOutput` events into the library's `StreamEvent` enum
 //! - Inference profile support for cross-region routing
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 
@@ -19,7 +19,7 @@ use aws_sdk_bedrockruntime::types::{
     SystemContentBlock, Tool, ToolConfiguration, ToolInputSchema, ToolResultBlock,
     ToolResultContentBlock, ToolSpecification, ToolUseBlock,
 };
-use aws_smithy_types::Document;
+use aws_smithy_types::{Blob, Document};
 
 use crate::config::BedrockConfig;
 use crate::error::{
@@ -79,9 +79,10 @@ impl BedrockProvider {
     fn convert_messages(
         &self,
         messages: &[crate::types::Message],
+        target: ReasoningTarget,
     ) -> Result<Vec<BedrockMessage>, ProviderError> {
         let thinking_enabled = self.config.thinking.is_some();
-        convert_messages(messages, thinking_enabled)
+        convert_messages(messages, thinking_enabled, target)
     }
 
     /// Convert our tools to Bedrock format
@@ -122,6 +123,92 @@ impl BedrockProvider {
     }
 }
 
+/// How the target Bedrock model accepts replayed reasoning history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReasoningTarget {
+    /// Claude-family target.
+    Claude,
+    /// Kimi K3 target.
+    KimiK3,
+    /// Target with the budget-driven replay behavior.
+    Legacy,
+}
+
+impl ReasoningTarget {
+    /// Resolve the replay target from the wire model. System inference-profile
+    /// ARNs use their resource ID; opaque application profiles use the
+    /// configured model.
+    fn resolve(wire_model: &str, configured_model: &str) -> Self {
+        if let Some(resource_id) = system_inference_profile_id(wire_model) {
+            return Self::from_known_id(resource_id);
+        }
+        if is_application_inference_profile_arn(wire_model) {
+            return Self::from_known_id(configured_model);
+        }
+        Self::from_known_id(wire_model)
+    }
+
+    fn from_known_id(model_id: &str) -> Self {
+        if is_kimi_k3(model_id) {
+            Self::KimiK3
+        } else if is_claude_model(model_id) {
+            Self::Claude
+        } else {
+            Self::Legacy
+        }
+    }
+}
+
+/// Return whether the ID is an application inference-profile ARN.
+///
+/// Application profiles carry an opaque application ID rather than a model ID.
+fn is_application_inference_profile_arn(model_id: &str) -> bool {
+    model_id.starts_with("arn:")
+        && model_id
+            .split_once(":application-inference-profile/")
+            .is_some()
+}
+
+/// Return the resource ID of a system inference-profile ARN.
+///
+/// Application inference-profile ARNs carry an opaque application ID and are
+/// not system profiles.
+fn system_inference_profile_id(model_id: &str) -> Option<&str> {
+    if !model_id.starts_with("arn:") {
+        return None;
+    }
+    model_id
+        .split_once(":inference-profile/")
+        .map(|(_, resource_id)| resource_id)
+}
+
+/// Documented Kimi K3 Converse inference profile IDs.
+const KIMI_K3_MODEL_IDS: &[&str] = &[
+    "moonshotai.kimi-k3",
+    "us.moonshotai.kimi-k3",
+    "in.moonshotai.kimi-k3",
+    "global.moonshotai.kimi-k3",
+];
+
+/// Claude model and inference-profile ID prefixes.
+const CLAUDE_MODEL_PREFIXES: &[&str] = &[
+    "anthropic.claude-",
+    "us.anthropic.claude-",
+    "eu.anthropic.claude-",
+    "apac.anthropic.claude-",
+    "global.anthropic.claude-",
+];
+
+fn is_kimi_k3(model_id: &str) -> bool {
+    KIMI_K3_MODEL_IDS.contains(&model_id)
+}
+
+fn is_claude_model(model_id: &str) -> bool {
+    CLAUDE_MODEL_PREFIXES
+        .iter()
+        .any(|prefix| model_id.starts_with(prefix))
+}
+
 /// Convert library messages to Bedrock format, merging consecutive same-role messages.
 ///
 /// Bedrock's converse API requires strictly alternating User/Assistant roles.
@@ -130,13 +217,14 @@ impl BedrockProvider {
 /// to `ConversationRole::User`, consecutive tool-result messages must be merged
 /// into a single Bedrock User message to satisfy the alternation constraint.
 ///
-/// Replayed `Thinking` blocks take the wire shape the configured mode
-/// expects: with thinking configured they replay as `ReasoningContent`
-/// blocks (Claude's round-trip shape); without it they flatten to
-/// `<thinking>` text for models that do not accept reasoning input.
+/// Claude targets replay signed reasoning and byte-valued opaque reasoning as
+/// `ReasoningContent` whether or not a generation budget is configured. Kimi
+/// K3 omits prior reasoning blocks and keeps visible content and tool results.
+/// Other targets keep the budget-driven replay behavior.
 fn convert_messages(
     messages: &[crate::types::Message],
     thinking_enabled: bool,
+    target: ReasoningTarget,
 ) -> Result<Vec<BedrockMessage>, ProviderError> {
     // Phase 1: Convert content blocks, merging consecutive same-role entries.
     let mut pairs: Vec<(ConversationRole, Vec<BedrockContentBlock>)> = Vec::new();
@@ -156,19 +244,38 @@ fn convert_messages(
                 ContentBlock::Text { text } => {
                     content_blocks.push(BedrockContentBlock::Text(text.clone()));
                 }
-                ContentBlock::Thinking { text } => {
-                    match replay_thinking_block(text, thinking_enabled) {
-                        Some(block) => content_blocks.push(block),
-                        None => continue,
+                ContentBlock::Thinking { text } => match target {
+                    ReasoningTarget::KimiK3 => continue,
+                    ReasoningTarget::Claude | ReasoningTarget::Legacy => {
+                        if let Some(block) = replay_thinking_block(text, None, thinking_enabled) {
+                            content_blocks.push(block);
+                        }
                     }
-                }
-                ContentBlock::SignedThinking { text, .. } => {
-                    match replay_thinking_block(text, thinking_enabled) {
-                        Some(block) => content_blocks.push(block),
-                        None => continue,
+                },
+                ContentBlock::SignedThinking { text, signature } => match target {
+                    ReasoningTarget::KimiK3 => continue,
+                    ReasoningTarget::Claude => {
+                        if let Some(block) = replay_thinking_block(text, Some(signature), true) {
+                            content_blocks.push(block);
+                        }
                     }
-                }
+                    ReasoningTarget::Legacy => {
+                        if let Some(block) =
+                            replay_thinking_block(text, Some(signature), thinking_enabled)
+                        {
+                            content_blocks.push(block);
+                        }
+                    }
+                },
+                // Anthropic redacted_thinking data is provider-specific opaque
+                // text, not Bedrock raw bytes; dropped rather than reinterpreted.
                 ContentBlock::RedactedThinking { .. } => continue,
+                ContentBlock::OpaqueReasoning { data } => match target {
+                    ReasoningTarget::KimiK3 | ReasoningTarget::Legacy => continue,
+                    ReasoningTarget::Claude => {
+                        content_blocks.push(redacted_reasoning_block(data.clone()));
+                    }
+                },
                 // OpenAI Responses replay token: no Bedrock wire
                 // equivalent, dropped rather than guessed at.
                 ContentBlock::EncryptedReasoning { .. } => continue,
@@ -300,7 +407,9 @@ impl Provider for BedrockProvider {
                 .unwrap_or_else(|| self.config.model.model_id().to_owned());
 
             // ── Build the Bedrock converse_stream request ────────────────
-            let messages = self.convert_messages(&request.messages)?;
+            let reasoning_target =
+                ReasoningTarget::resolve(&model_id, self.config.model.model_id());
+            let messages = self.convert_messages(&request.messages, reasoning_target)?;
             let mut req = self
                 .client
                 .converse_stream()
@@ -332,12 +441,14 @@ impl Provider for BedrockProvider {
                 req = req.tool_config(tool_config);
             }
 
-            // Add the thinking block when extended thinking is configured
-            // (Claude family; default-reasoning models need no field).
+            // Add the thinking block when extended thinking is configured.
+            // Kimi K3 reasons by default and must not receive a Claude budget.
             if let Some(thinking) = &self.config.thinking {
-                req = req.additional_model_request_fields(thinking_request_fields(
-                    thinking.budget_tokens(),
-                ));
+                if reasoning_target != ReasoningTarget::KimiK3 {
+                    req = req.additional_model_request_fields(thinking_request_fields(
+                        thinking.budget_tokens(),
+                    ));
+                }
             }
 
             // ── Send request and classify errors ────────────────────────
@@ -372,11 +483,14 @@ impl Provider for BedrockProvider {
             // drain the buffer before fetching the next raw event.
             //
             // Buffer bound: parse_bedrock_event returns at most 2
-            // events per Bedrock stream event (the worst case is
-            // ContentBlockStart for a tool_use, which emits
-            // ContentBlockStart + ToolUseStart). All other event types produce
-            // 0 or 1 events. The buffer is fully drained before fetching the
-            // next raw event, so it never accumulates across events.
+            // events per Bedrock stream event. A tool-use start emits
+            // ContentBlockStart + ToolUseStart; the first delta of a
+            // block without an emitted start emits ContentBlockStart
+            // + that delta; and a stop emits ContentBlockStop plus any
+            // accumulated opaque reasoning delta. All other event types
+            // produce 0 or 1 events. The buffer is fully drained before
+            // fetching the next raw event, so it never accumulates across
+            // events.
             let event_stream = futures::stream::unfold(
                 (
                     stream,
@@ -477,8 +591,28 @@ impl Provider for BedrockProvider {
 #[derive(Default)]
 struct StreamState {
     tool_call_ids: HashMap<usize, String>,
+    /// Block indexes whose typed `ContentBlockStart` has been emitted.
+    typed_starts: HashSet<usize>,
+    /// Opaque reasoning bytes accumulated per block index.
+    redacted_bytes: HashMap<usize, Vec<u8>>,
     /// Stored from MessageStop, emitted with Metadata for a single Completed event
     stop_reason: Option<StopReason>,
+}
+
+impl StreamState {
+    /// Emit the `ContentBlockStart` for a block unless one was already emitted.
+    /// The type comes from the first delta when the start frame supplied none.
+    fn ensure_typed_start(
+        &mut self,
+        index: usize,
+        block_type: ContentBlockType,
+    ) -> Vec<Result<StreamEvent, StreamError>> {
+        if self.typed_starts.insert(index) {
+            vec![Ok(StreamEvent::ContentBlockStart { index, block_type })]
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 /// Check if two sets of content blocks can be merged into a single Bedrock message.
@@ -498,31 +632,42 @@ fn blocks_compatible(existing: &[BedrockContentBlock], new: &[BedrockContentBloc
 
 /// Build the wire shape for one replayed `Thinking` block.
 ///
-/// With thinking configured, the block replays as a `ReasoningContent`
-/// block. Without it, the block flattens to `<thinking>` text so models
-/// that reject reasoning input still receive the context. An empty
-/// reasoning text returns `None`: Bedrock rejects a `ReasoningContent`
-/// block with no content.
-fn replay_thinking_block(text: &str, thinking_enabled: bool) -> Option<BedrockContentBlock> {
+/// When `thinking_enabled` is true, the block replays as a `ReasoningContent`
+/// block carrying the signature when present. Otherwise it flattens to
+/// `<thinking>` text. An empty unsigned block returns `None`; a signed block
+/// keeps its empty text so the signature survives.
+fn replay_thinking_block(
+    text: &str,
+    signature: Option<&str>,
+    thinking_enabled: bool,
+) -> Option<BedrockContentBlock> {
     if !thinking_enabled {
         return Some(BedrockContentBlock::Text(format!(
             "<thinking>{text}</thinking>"
         )));
     }
-    if text.is_empty() {
+    if text.is_empty() && signature.is_none() {
         return None;
     }
     #[allow(
         clippy::expect_used,
-        reason = "text is non-empty, the only required ReasoningTextBlock field"
+        reason = "text is always set by the builder call, including when empty"
     )]
     let reasoning = aws_sdk_bedrockruntime::types::ReasoningTextBlock::builder()
         .text(text)
+        .set_signature(signature.map(str::to_owned))
         .build()
         .expect("text is set, the only required field");
     Some(BedrockContentBlock::ReasoningContent(
         aws_sdk_bedrockruntime::types::ReasoningContentBlock::ReasoningText(reasoning),
     ))
+}
+
+/// Build the wire shape for one opaque redacted reasoning block.
+fn redacted_reasoning_block(data: Vec<u8>) -> BedrockContentBlock {
+    BedrockContentBlock::ReasoningContent(
+        aws_sdk_bedrockruntime::types::ReasoningContentBlock::RedactedContent(Blob::new(data)),
+    )
 }
 
 /// Build the `additionalModelRequestFields` document for a configured
@@ -591,6 +736,7 @@ fn parse_bedrock_event(
                         state
                             .tool_call_ids
                             .insert(index, tool.tool_use_id().to_owned());
+                        state.typed_starts.insert(index);
 
                         vec![
                             Ok(StreamEvent::ContentBlockStart {
@@ -603,20 +749,21 @@ fn parse_bedrock_event(
                             })),
                         ]
                     }
-                    _ => vec![Ok(StreamEvent::ContentBlockStart {
-                        index,
-                        block_type: ContentBlockType::Text,
-                    })],
+                    _ => {
+                        state.typed_starts.insert(index);
+                        vec![Ok(StreamEvent::ContentBlockStart {
+                            index,
+                            block_type: ContentBlockType::Text,
+                        })]
+                    }
                 }
             } else {
-                vec![Ok(StreamEvent::ContentBlockStart {
-                    index,
-                    block_type: ContentBlockType::Text,
-                })]
+                vec![]
             }
         }
         ConverseStreamOutput::ContentBlockDelta(delta) => {
             if let Some(d) = delta.delta() {
+                let index = usize::try_from(delta.content_block_index()).unwrap_or(0);
                 // ContentBlockDelta is #[non_exhaustive] in the AWS SDK
                 #[allow(
                     clippy::wildcard_enum_match_arm,
@@ -624,12 +771,13 @@ fn parse_bedrock_event(
                 )]
                 match d {
                     aws_sdk_bedrockruntime::types::ContentBlockDelta::Text(text) => {
-                        vec![Ok(StreamEvent::Delta(StreamDelta::TextDelta {
+                        let mut events = state.ensure_typed_start(index, ContentBlockType::Text);
+                        events.push(Ok(StreamEvent::Delta(StreamDelta::TextDelta {
                             text: text.clone(),
-                        }))]
+                        })));
+                        events
                     }
                     aws_sdk_bedrockruntime::types::ContentBlockDelta::ToolUse(tool) => {
-                        let index = usize::try_from(delta.content_block_index()).unwrap_or(0);
                         let Some(id) = state.tool_call_ids.get(&index) else {
                             return vec![Err(StreamError::Deserialize {
                                 message: format!(
@@ -654,14 +802,34 @@ fn parse_bedrock_event(
                         match reasoning {
                             aws_sdk_bedrockruntime::types::ReasoningContentBlockDelta::Text(
                                 text,
-                            ) => vec![Ok(StreamEvent::Delta(StreamDelta::ThinkingDelta {
-                                thinking: text.clone(),
-                            }))],
+                            ) => {
+                                let mut events =
+                                    state.ensure_typed_start(index, ContentBlockType::Thinking);
+                                events.push(Ok(StreamEvent::Delta(StreamDelta::ThinkingDelta {
+                                    thinking: text.clone(),
+                                })));
+                                events
+                            }
                             aws_sdk_bedrockruntime::types::ReasoningContentBlockDelta::Signature(
                                 signature,
-                            ) => vec![Ok(StreamEvent::Delta(StreamDelta::SignatureDelta {
-                                signature: signature.clone(),
-                            }))],
+                            ) => {
+                                let mut events =
+                                    state.ensure_typed_start(index, ContentBlockType::Thinking);
+                                events.push(Ok(StreamEvent::Delta(StreamDelta::SignatureDelta {
+                                    signature: signature.clone(),
+                                })));
+                                events
+                            }
+                            aws_sdk_bedrockruntime::types::ReasoningContentBlockDelta::RedactedContent(
+                                blob,
+                            ) => {
+                                state
+                                    .redacted_bytes
+                                    .entry(index)
+                                    .or_default()
+                                    .extend_from_slice(blob.as_ref());
+                                state.ensure_typed_start(index, ContentBlockType::Thinking)
+                            }
                             _ => vec![],
                         }
                     }
@@ -674,7 +842,15 @@ fn parse_bedrock_event(
         ConverseStreamOutput::ContentBlockStop(stop) => {
             let index = usize::try_from(stop.content_block_index()).unwrap_or(0);
             state.tool_call_ids.remove(&index);
-            vec![Ok(StreamEvent::ContentBlockStop { index })]
+            let mut events = state.ensure_typed_start(index, ContentBlockType::Text);
+            if let Some(data) = state.redacted_bytes.remove(&index) {
+                events.push(Ok(StreamEvent::Delta(StreamDelta::OpaqueReasoningDelta {
+                    data,
+                })));
+            }
+            state.typed_starts.remove(&index);
+            events.push(Ok(StreamEvent::ContentBlockStop { index }));
+            events
         }
         ConverseStreamOutput::MessageStop(stop) => {
             // Store stop_reason in state; emit Completed only from Metadata
@@ -732,6 +908,7 @@ mod tests {
         ContentBlockDeltaEvent as BedrockContentBlockDeltaEvent,
         ContentBlockStart as BedrockContentBlockStart,
         ContentBlockStartEvent as BedrockContentBlockStartEvent,
+        ContentBlockStopEvent as BedrockContentBlockStopEvent,
         ConverseStreamOutput as BedrockConverseStreamOutput,
         ToolUseBlockDelta as BedrockToolUseBlockDelta,
         ToolUseBlockStart as BedrockToolUseBlockStart,
@@ -764,6 +941,15 @@ mod tests {
                 content: ToolResultContent::Text(output.into()),
                 is_error: false,
             }],
+        )
+    }
+
+    fn bedrock_block_stop(index: i32) -> BedrockConverseStreamOutput {
+        BedrockConverseStreamOutput::ContentBlockStop(
+            BedrockContentBlockStopEvent::builder()
+                .content_block_index(index)
+                .build()
+                .unwrap(),
         )
     }
 
@@ -811,7 +997,7 @@ mod tests {
             tool_result("tu2", "file1.txt\nfile2.txt"),
         ];
 
-        let bedrock = convert_messages(&messages, false).unwrap();
+        let bedrock = convert_messages(&messages, false, ReasoningTarget::Legacy).unwrap();
 
         // Should be 3 messages: User, Assistant, User (merged tool results)
         assert_eq!(
@@ -844,7 +1030,7 @@ mod tests {
             tool_result("tu1", "12:00"),
         ];
 
-        let bedrock = convert_messages(&messages, false).unwrap();
+        let bedrock = convert_messages(&messages, false, ReasoningTarget::Legacy).unwrap();
 
         assert_eq!(bedrock.len(), 3);
         assert_eq!(bedrock[0].role(), &ConversationRole::User);
@@ -867,7 +1053,7 @@ mod tests {
             user_msg("Hello"),
         ];
 
-        let bedrock = convert_messages(&messages, false).unwrap();
+        let bedrock = convert_messages(&messages, false, ReasoningTarget::Legacy).unwrap();
 
         assert_eq!(bedrock.len(), 1);
         assert_eq!(bedrock[0].role(), &ConversationRole::User);
@@ -963,7 +1149,7 @@ mod tests {
         // in practice, but guard against it), they must NOT be merged because
         // Bedrock rejects messages mixing conversation and tool result blocks.
         let messages = vec![user_msg("Hello"), tool_result("tu1", "result")];
-        let bedrock = convert_messages(&messages, false).unwrap();
+        let bedrock = convert_messages(&messages, false, ReasoningTarget::Legacy).unwrap();
         // Should be 2 separate messages, not merged
         assert_eq!(bedrock.len(), 2);
         assert_eq!(bedrock[0].role(), &ConversationRole::User);
@@ -1051,7 +1237,7 @@ mod tests {
         BedrockReasoningContentBlockDelta::Signature(signature.to_owned())
     }
 
-    /// A reasoning text delta surfaces as ThinkingDelta.
+    /// A reasoning text delta surfaces as a ThinkingDelta after its typed start.
     #[test]
     fn reasoning_text_delta_surfaces_as_thinking_delta() {
         let mut state = StreamState::default();
@@ -1059,8 +1245,19 @@ mod tests {
             bedrock_reasoning_delta(reasoning_text_delta("91 is not prime")),
             &mut state,
         );
-        assert_eq!(events.len(), 1);
-        match events.into_iter().next().unwrap().unwrap() {
+        assert_eq!(
+            events.len(),
+            2,
+            "the first reasoning delta emits its typed start",
+        );
+        assert!(matches!(
+            &events[0],
+            Ok(StreamEvent::ContentBlockStart {
+                index: 0,
+                block_type: ContentBlockType::Thinking,
+            })
+        ));
+        match events.into_iter().nth(1).unwrap().unwrap() {
             StreamEvent::Delta(StreamDelta::ThinkingDelta { thinking }) => {
                 assert_eq!(thinking, "91 is not prime");
             }
@@ -1068,8 +1265,9 @@ mod tests {
         }
     }
 
-    /// A reasoning signature delta surfaces as SignatureDelta: the stream
-    /// vocabulary carries it so downstream accumulation can retain it.
+    /// A reasoning signature delta surfaces as a SignatureDelta after its
+    /// typed start: the stream vocabulary carries it so downstream
+    /// accumulation can retain it.
     #[test]
     fn reasoning_signature_delta_surfaces_as_signature_delta() {
         let mut state = StreamState::default();
@@ -1077,8 +1275,19 @@ mod tests {
             bedrock_reasoning_delta(reasoning_signature_delta("sig-1")),
             &mut state,
         );
-        assert_eq!(events.len(), 1);
-        match events.into_iter().next().unwrap().unwrap() {
+        assert_eq!(
+            events.len(),
+            2,
+            "the first reasoning delta emits its typed start",
+        );
+        assert!(matches!(
+            &events[0],
+            Ok(StreamEvent::ContentBlockStart {
+                index: 0,
+                block_type: ContentBlockType::Thinking,
+            })
+        ));
+        match events.into_iter().nth(1).unwrap().unwrap() {
             StreamEvent::Delta(StreamDelta::SignatureDelta { signature }) => {
                 assert_eq!(signature, "sig-1");
             }
@@ -1086,21 +1295,45 @@ mod tests {
         }
     }
 
-    /// Redacted reasoning produces no event: the library has no
-    /// redacted-thinking vocabulary yet.
+    /// Redacted reasoning chunks wait for the block stop and then emit one
+    /// opaque delta with the accumulated bytes.
     #[test]
-    fn redacted_reasoning_delta_produces_no_event() {
+    fn redacted_reasoning_chunks_emit_one_opaque_delta_at_stop() {
         let mut state = StreamState::default();
-        let events = parse_bedrock_event(
+        let first = parse_bedrock_event(
             bedrock_reasoning_delta(BedrockReasoningContentBlockDelta::RedactedContent(
-                aws_smithy_types::Blob::new(b"redacted"),
+                aws_smithy_types::Blob::new(vec![0xff, 0x00]),
             )),
             &mut state,
         );
-        assert!(
-            events.is_empty(),
-            "redacted reasoning is skipped, got {events:?}"
+        assert!(matches!(
+            &first[0],
+            Ok(StreamEvent::ContentBlockStart {
+                index: 0,
+                block_type: ContentBlockType::Thinking,
+            })
+        ));
+
+        let second = parse_bedrock_event(
+            bedrock_reasoning_delta(BedrockReasoningContentBlockDelta::RedactedContent(
+                aws_smithy_types::Blob::new(vec![0x80, 0xfe]),
+            )),
+            &mut state,
         );
+        assert!(second.is_empty(), "later chunks wait for the block stop");
+
+        let stop = parse_bedrock_event(bedrock_block_stop(0), &mut state);
+        assert_eq!(stop.len(), 2);
+        match &stop[0] {
+            Ok(StreamEvent::Delta(StreamDelta::OpaqueReasoningDelta { data })) => {
+                assert_eq!(data, &vec![0xff, 0x00, 0x80, 0xfe]);
+            }
+            other => panic!("expected opaque reasoning delta, got {other:?}"),
+        }
+        assert!(matches!(
+            &stop[1],
+            Ok(StreamEvent::ContentBlockStop { index: 0 })
+        ));
     }
 
     /// With thinking configured, a replayed Thinking block becomes a
@@ -1114,7 +1347,7 @@ mod tests {
             }],
         )];
 
-        let bedrock = convert_messages(&messages, true).unwrap();
+        let bedrock = convert_messages(&messages, true, ReasoningTarget::Legacy).unwrap();
         let block = &bedrock[0].content()[0];
         match block {
             BedrockContentBlock::ReasoningContent(reasoning) => {
@@ -1141,7 +1374,7 @@ mod tests {
             }],
         )];
 
-        let bedrock = convert_messages(&messages, false).unwrap();
+        let bedrock = convert_messages(&messages, false, ReasoningTarget::Legacy).unwrap();
         let block = &bedrock[0].content()[0];
         match block {
             BedrockContentBlock::Text(text) => {
@@ -1151,7 +1384,273 @@ mod tests {
         }
     }
 
-    /// The thinking request document carries the enabled type and budget.
+    /// An unsigned empty text block has no replayable content and is dropped.
+    #[test]
+    fn empty_unsigned_thinking_replays_no_block() {
+        let messages = vec![Message::new(
+            Role::Assistant,
+            vec![ContentBlock::Thinking {
+                text: String::new(),
+            }],
+        )];
+
+        let bedrock = convert_messages(&messages, true, ReasoningTarget::Legacy).unwrap();
+        assert!(
+            bedrock.is_empty(),
+            "an unsigned empty reasoning block must not reach Bedrock",
+        );
+    }
+
+    /// Without thinking configured, an empty signed block keeps the
+    /// historical flattening rather than becoming an empty reasoning block.
+    #[test]
+    fn empty_signed_thinking_flattens_when_not_configured() {
+        let messages = vec![Message::new(
+            Role::Assistant,
+            vec![ContentBlock::SignedThinking {
+                text: String::new(),
+                signature: "sig-1".to_owned(),
+            }],
+        )];
+
+        let bedrock = convert_messages(&messages, false, ReasoningTarget::Legacy).unwrap();
+        assert_eq!(
+            bedrock[0].content()[0],
+            BedrockContentBlock::Text("<thinking></thinking>".to_owned()),
+        );
+    }
+
+    #[test]
+    fn reasoning_target_matches_exact_k3_and_claude_ids() {
+        for id in [
+            "moonshotai.kimi-k3",
+            "us.moonshotai.kimi-k3",
+            "in.moonshotai.kimi-k3",
+            "global.moonshotai.kimi-k3",
+        ] {
+            assert_eq!(
+                ReasoningTarget::from_known_id(id),
+                ReasoningTarget::KimiK3,
+                "documented K3 ID {id} must select the K3 target",
+            );
+        }
+        assert_eq!(
+            ReasoningTarget::from_known_id("us.moonshotai.kimi-k2"),
+            ReasoningTarget::Legacy,
+        );
+        assert_eq!(
+            ReasoningTarget::from_known_id("my-anthropic.claude-fake"),
+            ReasoningTarget::Legacy,
+            "a Claude prefix inside another name must not select Claude",
+        );
+        assert_eq!(
+            ReasoningTarget::from_known_id("anthropic.claude-sonnet-4-20250514-v1:0"),
+            ReasoningTarget::Claude,
+        );
+        assert_eq!(
+            ReasoningTarget::from_known_id("us.anthropic.claude-sonnet-4-6"),
+            ReasoningTarget::Claude,
+        );
+        assert_eq!(
+            ReasoningTarget::from_known_id("global.anthropic.claude-sonnet-4-6"),
+            ReasoningTarget::Claude,
+        );
+
+        let application =
+            "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/opaque";
+        assert_eq!(
+            ReasoningTarget::resolve(application, "global.moonshotai.kimi-k3"),
+            ReasoningTarget::KimiK3,
+            "an application profile falls back to the configured K3 model",
+        );
+        assert_eq!(
+            ReasoningTarget::resolve(application, "us.anthropic.claude-sonnet-4-6"),
+            ReasoningTarget::Claude,
+            "an application profile falls back to the configured Claude model",
+        );
+
+        let system_k3 =
+            "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.moonshotai.kimi-k3";
+        assert_eq!(
+            ReasoningTarget::resolve(system_k3, "us.anthropic.claude-sonnet-4-6"),
+            ReasoningTarget::KimiK3,
+            "a system inference-profile ARN must use its resource ID",
+        );
+        let system_claude = "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4-6";
+        assert_eq!(
+            ReasoningTarget::resolve(system_claude, "us.moonshotai.kimi-k3"),
+            ReasoningTarget::Claude,
+            "a system Claude ARN must use its resource ID",
+        );
+        let system_k2 =
+            "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.moonshotai.kimi-k2";
+        assert_eq!(
+            ReasoningTarget::resolve(system_k2, "us.anthropic.claude-sonnet-4-6"),
+            ReasoningTarget::Legacy,
+            "an explicit system legacy ID must win over the configured model",
+        );
+        let application_k3_like = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/us.moonshotai.kimi-k3";
+        assert_eq!(
+            ReasoningTarget::resolve(application_k3_like, "us.anthropic.claude-sonnet-4-6"),
+            ReasoningTarget::Claude,
+            "an application profile resource ID must not be treated as a model",
+        );
+
+        assert_eq!(
+            ReasoningTarget::resolve(
+                "global.moonshotai.kimi-k3",
+                "us.anthropic.claude-sonnet-4-6"
+            ),
+            ReasoningTarget::KimiK3,
+            "a known bare wire model wins over the configured model",
+        );
+    }
+
+    #[test]
+    fn kimi_k3_omits_reasoning_and_keeps_visible_and_tool_blocks() {
+        let history = vec![Message::new(
+            Role::Assistant,
+            vec![
+                ContentBlock::Thinking {
+                    text: "unsigned".to_owned(),
+                },
+                ContentBlock::SignedThinking {
+                    text: "plan".to_owned(),
+                    signature: "sig".to_owned(),
+                },
+                ContentBlock::OpaqueReasoning {
+                    data: vec![0xff, 0x00],
+                },
+                ContentBlock::Text {
+                    text: "ANSWER".to_owned(),
+                },
+                ContentBlock::ToolUse {
+                    id: ToolCallId::new("toolu_1"),
+                    name: ToolName::new("echo").unwrap(),
+                    input: serde_json::json!({"x": 1}),
+                },
+            ],
+        )];
+        let original = history.clone();
+
+        let bedrock = convert_messages(&history, true, ReasoningTarget::KimiK3).unwrap();
+        let blocks = bedrock[0].content();
+        assert_eq!(
+            blocks.len(),
+            2,
+            "K3 must keep only visible text and the tool call",
+        );
+        assert!(matches!(&blocks[0], BedrockContentBlock::Text(text) if text == "ANSWER"));
+        assert!(matches!(&blocks[1], BedrockContentBlock::ToolUse(tool) if tool.name() == "echo"));
+        assert_eq!(
+            history, original,
+            "outbound conversion must not mutate persisted history",
+        );
+    }
+
+    #[test]
+    fn claude_signed_reasoning_replays_without_a_budget() {
+        let messages = vec![Message::new(
+            Role::Assistant,
+            vec![ContentBlock::SignedThinking {
+                text: "plan".to_owned(),
+                signature: "sig-1".to_owned(),
+            }],
+        )];
+
+        let bedrock = convert_messages(&messages, false, ReasoningTarget::Claude).unwrap();
+        let reasoning = bedrock[0].content()[0]
+            .as_reasoning_content()
+            .unwrap()
+            .as_reasoning_text()
+            .unwrap();
+        assert_eq!(reasoning.text(), "plan");
+        assert_eq!(reasoning.signature(), Some("sig-1"));
+    }
+
+    #[test]
+    fn provider_redacted_string_is_omitted_for_every_target() {
+        for target in [
+            ReasoningTarget::Claude,
+            ReasoningTarget::KimiK3,
+            ReasoningTarget::Legacy,
+        ] {
+            for thinking_enabled in [false, true] {
+                let messages = vec![Message::new(
+                    Role::Assistant,
+                    vec![
+                        ContentBlock::RedactedThinking {
+                            data: "opaque".to_owned(),
+                        },
+                        ContentBlock::Text {
+                            text: "ANSWER".to_owned(),
+                        },
+                    ],
+                )];
+
+                let bedrock = convert_messages(&messages, thinking_enabled, target).unwrap();
+                assert_eq!(
+                    bedrock[0].content().len(),
+                    1,
+                    "provider redacted text must stay omitted for {target:?}",
+                );
+                assert!(
+                    matches!(&bedrock[0].content()[0], BedrockContentBlock::Text(text) if text == "ANSWER"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn claude_preserves_signed_and_opaque_reasoning_order_without_a_budget() {
+        let messages = vec![Message::new(
+            Role::Assistant,
+            vec![
+                ContentBlock::SignedThinking {
+                    text: "plan".to_owned(),
+                    signature: "sig".to_owned(),
+                },
+                ContentBlock::RedactedThinking {
+                    data: "opaque".to_owned(),
+                },
+                ContentBlock::OpaqueReasoning {
+                    data: vec![0xff, 0x00],
+                },
+                ContentBlock::Text {
+                    text: "ANSWER".to_owned(),
+                },
+                ContentBlock::ToolUse {
+                    id: ToolCallId::new("toolu_1"),
+                    name: ToolName::new("echo").unwrap(),
+                    input: serde_json::json!({"x": 1}),
+                },
+            ],
+        )];
+
+        let bedrock = convert_messages(&messages, false, ReasoningTarget::Claude).unwrap();
+        let blocks = bedrock[0].content();
+        assert_eq!(
+            blocks.len(),
+            4,
+            "provider redacted text is omitted; signed, opaque, text, and tool remain",
+        );
+        let signed = blocks[0]
+            .as_reasoning_content()
+            .unwrap()
+            .as_reasoning_text()
+            .unwrap();
+        assert_eq!(signed.text(), "plan");
+        assert_eq!(signed.signature(), Some("sig"));
+        let byte_redacted = blocks[1]
+            .as_reasoning_content()
+            .unwrap()
+            .as_redacted_content()
+            .unwrap();
+        assert_eq!(byte_redacted.as_ref(), &[0xff, 0x00]);
+        assert!(matches!(&blocks[2], BedrockContentBlock::Text(text) if text == "ANSWER"));
+        assert!(matches!(&blocks[3], BedrockContentBlock::ToolUse(tool) if tool.name() == "echo"));
+    }
+
     #[test]
     fn thinking_request_fields_shape() {
         let Document::Object(fields) = thinking_request_fields(2048) else {
@@ -1170,3 +1669,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod replay_tests;

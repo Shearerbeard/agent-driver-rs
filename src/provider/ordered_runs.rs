@@ -13,7 +13,6 @@ use crate::error::StreamError;
 use crate::streaming::{ContentBlockType, StreamDelta, StreamEvent};
 use crate::types::{ContentBlock, ToolCallId, ToolName};
 
-/// Content runs in the order their first delta arrived.
 #[derive(Default)]
 pub(crate) struct OrderedRuns {
     runs: Vec<Run>,
@@ -105,7 +104,6 @@ impl Run {
 }
 
 impl OrderedRuns {
-    /// Append a text delta and emit its block start on the first delta.
     pub(crate) fn push_text(
         &mut self,
         text: &str,
@@ -128,7 +126,6 @@ impl OrderedRuns {
         })));
     }
 
-    /// Append a thinking delta and emit its block start on the first delta.
     pub(crate) fn push_thinking(
         &mut self,
         thinking: &str,
@@ -151,8 +148,6 @@ impl OrderedRuns {
         })));
     }
 
-    /// Apply one tool-call delta for a provider tool index.
-    ///
     /// A live start is emitted only once both id and name are known, so the
     /// matching `ContentBlockStart` and `ToolUseStart` stay adjacent.
     pub(crate) fn push_tool_delta(
@@ -182,7 +177,6 @@ impl OrderedRuns {
         self.emit_tool_live(run_index, events);
     }
 
-    /// Close live blocks and emit the authoritative block sequence.
     pub(crate) fn finish(&self, events: &mut Vec<Result<StreamEvent, StreamError>>) {
         for (index, run) in self.runs.iter().enumerate() {
             if run.live_started && !run.live_stopped {

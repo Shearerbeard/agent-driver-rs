@@ -11,7 +11,7 @@
 use std::collections::VecDeque;
 
 use futures::{Stream, StreamExt as _};
-use reqwest_eventsource::{Event, EventSource};
+use reqwest_eventsource::{Error as EventSourceError, Event, EventSource};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{StreamError, StreamErrorKind};
@@ -30,21 +30,26 @@ use crate::streaming::StreamEvent;
 /// - `Some(Err(e))` — stream error to emit
 /// - `None` — skip this SSE message (continue polling)
 ///
-/// `on_done` is called when the done marker is received. It receives the
-/// current state and returns an optional final event to emit before the
-/// stream terminates. Return `None` to just end the stream silently.
+/// `stream_end_is_clean` selects how a source close is reported. When true,
+/// `on_end` runs and the stream completes; when false, the close becomes a
+/// `ConnectionLost` error. A provider done marker always runs `on_end`.
+///
+/// `on_end` returns the final events to emit before the stream terminates.
+/// It is not called after a parse or transport error, cancellation, or an
+/// earlier end.
 pub fn buffered_sse_stream<State, F, D>(
     event_source: EventSource,
     cancellation: CancellationToken,
     initial_state: State,
     done_message: Option<&'static str>,
+    stream_end_is_clean: bool,
     parse_fn: F,
-    on_done: D,
+    on_end: D,
 ) -> impl Stream<Item = Result<StreamEvent, StreamError>>
 where
     State: Send + 'static,
     F: Fn(&str, &mut State) -> Option<Result<Vec<StreamEvent>, StreamError>> + Send + 'static,
-    D: Fn(&State) -> Option<StreamEvent> + Send + 'static,
+    D: Fn(&State) -> Vec<Result<StreamEvent, StreamError>> + Send + 'static,
 {
     struct SseState<S> {
         event_source: EventSource,
@@ -52,6 +57,7 @@ where
         state: S,
         pending: VecDeque<Result<StreamEvent, StreamError>>,
         done_msg: Option<&'static str>,
+        ended: bool,
     }
 
     let sse = SseState {
@@ -60,18 +66,21 @@ where
         state: initial_state,
         pending: VecDeque::new(),
         done_msg: done_message,
+        ended: false,
     };
 
     futures::stream::unfold(
-        (sse, parse_fn, on_done),
-        |(mut s, parse, done)| async move {
-            // Drain buffered events first
-            if let Some(event) = s.pending.pop_front() {
-                return Some((event, (s, parse, done)));
-            }
-
+        (sse, parse_fn, on_end),
+        move |(mut s, parse, end)| async move {
             loop {
                 if s.cancellation.is_cancelled() {
+                    return None;
+                }
+                // Drain buffered events first
+                if let Some(event) = s.pending.pop_front() {
+                    return Some((event, (s, parse, end)));
+                }
+                if s.ended {
                     return None;
                 }
 
@@ -89,33 +98,52 @@ where
                                 // Check for provider-specific done marker
                                 if let Some(done_str) = s.done_msg {
                                     if msg.data == done_str {
-                                        return done(&s.state)
-                                            .map(|evt| (Ok(evt), (s, parse, done)));
+                                        s.ended = true;
+                                        s.pending.extend(end(&s.state));
+                                        continue;
                                     }
                                 }
 
                                 match parse(&msg.data, &mut s.state) {
                                     Some(Ok(events)) => {
-                                        let mut iter = events.into_iter();
-                                        if let Some(first) = iter.next() {
-                                            for remaining in iter {
-                                                s.pending.push_back(Ok(remaining));
-                                            }
-                                            return Some((Ok(first), (s, parse, done)));
+                                        if events.is_empty() {
+                                            continue;
                                         }
-                                        continue;
+                                        s.pending.extend(events.into_iter().map(Ok));
                                     }
                                     Some(Err(e)) => {
-                                        return Some((Err(e), (s, parse, done)));
+                                        s.ended = true;
+                                        s.pending.push_back(Err(e));
                                     }
                                     None => continue,
                                 }
                             }
-                            Some(Err(e)) => {
-                                let err = StreamError::ConnectionLost { kind: StreamErrorKind::ConnectionDropped, message: e.to_string() };
-                                return Some((Err(err), (s, parse, done)));
+                            Some(Err(EventSourceError::StreamEnded)) => {
+                                s.ended = true;
+                                if stream_end_is_clean {
+                                    s.pending.extend(end(&s.state));
+                                } else {
+                                    let err = StreamError::ConnectionLost {
+                                        kind: StreamErrorKind::ConnectionDropped,
+                                        message: EventSourceError::StreamEnded.to_string(),
+                                    };
+                                    s.pending.push_back(Err(err));
+                                }
                             }
-                            None => return None,
+                            Some(Err(e)) => {
+                                s.ended = true;
+                                let err = StreamError::ConnectionLost {
+                                    kind: StreamErrorKind::ConnectionDropped,
+                                    message: e.to_string(),
+                                };
+                                s.pending.push_back(Err(err));
+                            }
+                            None => {
+                                s.ended = true;
+                                if stream_end_is_clean {
+                                    s.pending.extend(end(&s.state));
+                                }
+                            }
                         }
                     }
                 }
@@ -297,6 +325,59 @@ where
             }
         },
     )
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio::net::TcpListener;
+
+    /// Serve one offline SSE response over loopback. Returns the endpoint URL.
+    pub(crate) async fn serve_sse(body: String) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("fixture listener must bind");
+        let address = listener
+            .local_addr()
+            .expect("fixture listener must have an address");
+        tokio::spawn(async move {
+            let (socket, _) = listener
+                .accept()
+                .await
+                .expect("fixture must accept one connection");
+            let (read_half, mut write_half) = socket.into_split();
+            let mut reader = BufReader::new(read_half);
+            loop {
+                let mut line = String::new();
+                if reader
+                    .read_line(&mut line)
+                    .await
+                    .expect("fixture must read request headers")
+                    == 0
+                    || line == "\r\n"
+                {
+                    break;
+                }
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\n\
+                 Content-Type: text/event-stream\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\r\n",
+                body.len()
+            );
+            write_half
+                .write_all(head.as_bytes())
+                .await
+                .expect("fixture must write response headers");
+            write_half
+                .write_all(body.as_bytes())
+                .await
+                .expect("fixture must write the SSE response");
+            write_half.flush().await.expect("fixture must flush");
+        });
+        format!("http://{address}/v1/chat/completions")
+    }
 }
 
 #[cfg(test)]

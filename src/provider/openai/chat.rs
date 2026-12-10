@@ -4,19 +4,16 @@
 //! deltas from OpenAI-compatible endpoints, and the BYOT chunk wrapper
 //! that keeps third-party reasoning fields alive through deserialization.
 
-use std::collections::HashMap;
 use std::pin::Pin;
 
 use serde_json::{Value as JsonValue, json};
 
 use crate::config::OpenAiChatReasoningReplay;
 use crate::error::{ProviderError, StreamError, StreamErrorKind};
+use crate::provider::ordered_runs::OrderedRuns;
 use crate::provider::{CompletionRequest, ProviderContext, ProviderKind};
-use crate::streaming::{
-    CompletionMetadata, ContentBlockType, StopReason, StreamDelta, StreamEvent, StreamHandle,
-    TokenUsage,
-};
-use crate::types::{ContentBlock, Message, ModelId, Role, ToolCallId, ToolName, ToolResultContent};
+use crate::streaming::{CompletionMetadata, StopReason, StreamEvent, StreamHandle, TokenUsage};
+use crate::types::{ContentBlock, Message, ModelId, Role, ToolName, ToolResultContent};
 use async_openai::types::chat::{
     ChatCompletionMessageToolCall, ChatCompletionMessageToolCalls,
     ChatCompletionRequestAssistantMessageArgs, ChatCompletionRequestMessage,
@@ -628,89 +625,6 @@ impl OpenAiProvider {
     }
 }
 
-/// One contiguous run of Chat text, thinking, or tool deltas.
-struct Run {
-    kind: RunKind,
-    text: String,
-    tool_id: Option<String>,
-    tool_name: Option<ToolName>,
-    tool_arguments: String,
-    pending_arguments: Vec<String>,
-    tool_announced: bool,
-    live_started: bool,
-    live_stopped: bool,
-}
-
-#[derive(Clone, Copy)]
-enum RunKind {
-    Text,
-    Thinking,
-    Tool,
-}
-
-impl RunKind {
-    const fn block_type(self) -> ContentBlockType {
-        match self {
-            Self::Text => ContentBlockType::Text,
-            Self::Thinking => ContentBlockType::Thinking,
-            Self::Tool => ContentBlockType::ToolUse,
-        }
-    }
-}
-
-impl Run {
-    fn new(kind: RunKind) -> Self {
-        Self {
-            kind,
-            text: String::new(),
-            tool_id: None,
-            tool_name: None,
-            tool_arguments: String::new(),
-            pending_arguments: Vec::new(),
-            tool_announced: false,
-            live_started: false,
-            live_stopped: false,
-        }
-    }
-
-    fn to_content_block(&self) -> Option<ContentBlock> {
-        match self.kind {
-            RunKind::Text => {
-                if self.text.is_empty() {
-                    None
-                } else {
-                    Some(ContentBlock::Text {
-                        text: self.text.clone(),
-                    })
-                }
-            }
-            RunKind::Thinking => {
-                if self.text.is_empty() {
-                    None
-                } else {
-                    Some(ContentBlock::Thinking {
-                        text: self.text.clone(),
-                    })
-                }
-            }
-            RunKind::Tool => {
-                let id = self.tool_id.as_ref()?;
-                let name = self.tool_name.as_ref()?;
-                let input = if self.tool_arguments.is_empty() {
-                    json!({})
-                } else {
-                    serde_json::from_str(&self.tool_arguments).unwrap_or_else(|_| json!({}))
-                };
-                Some(ContentBlock::ToolUse {
-                    id: ToolCallId::new(id.as_str()),
-                    name: name.clone(),
-                    input,
-                })
-            }
-        }
-    }
-}
-
 /// State for tracking stream parsing
 #[derive(Default)]
 struct StreamState {
@@ -718,126 +632,10 @@ struct StreamState {
     stop_reason: Option<StopReason>,
     usage: Option<TokenUsage>,
     /// Content runs in the order they started.
-    runs: Vec<Run>,
-    current_text_run: Option<usize>,
-    current_thinking_run: Option<usize>,
-    /// Provider tool index to its run index.
-    tool_runs: HashMap<usize, usize>,
+    runs: OrderedRuns,
     started: bool,
     /// Preferred Chat reasoning output field for this connection.
     reasoning_output: crate::config::OpenAiChatReasoningOutput,
-}
-
-impl StreamState {
-    fn push_run(
-        &mut self,
-        kind: RunKind,
-        events: &mut Vec<Result<StreamEvent, StreamError>>,
-    ) -> usize {
-        let index = self.runs.len();
-        self.runs.push(Run::new(kind));
-        // A tool run takes its index immediately but waits to emit a live
-        // start until id and name are known, so Start and ToolUseStart stay
-        // adjacent.
-        if !matches!(kind, RunKind::Tool) {
-            let block_type = kind.block_type();
-            self.runs[index].live_started = true;
-            events.push(Ok(StreamEvent::ContentBlockStart { index, block_type }));
-        }
-        index
-    }
-
-    fn end_run(&mut self, index: usize, events: &mut Vec<Result<StreamEvent, StreamError>>) {
-        if let Some(run) = self.runs.get_mut(index) {
-            if run.live_started && !run.live_stopped {
-                run.live_stopped = true;
-                events.push(Ok(StreamEvent::ContentBlockStop { index }));
-            }
-        }
-    }
-
-    fn end_text_thinking_runs(&mut self, events: &mut Vec<Result<StreamEvent, StreamError>>) {
-        if let Some(index) = self.current_text_run.take() {
-            self.end_run(index, events);
-        }
-        if let Some(index) = self.current_thinking_run.take() {
-            self.end_run(index, events);
-        }
-    }
-
-    fn begin_text_run(&mut self, events: &mut Vec<Result<StreamEvent, StreamError>>) -> usize {
-        if let Some(index) = self.current_text_run {
-            return index;
-        }
-        if let Some(index) = self.current_thinking_run.take() {
-            self.end_run(index, events);
-        }
-        let index = self.push_run(RunKind::Text, events);
-        self.current_text_run = Some(index);
-        index
-    }
-
-    fn begin_thinking_run(&mut self, events: &mut Vec<Result<StreamEvent, StreamError>>) -> usize {
-        if let Some(index) = self.current_thinking_run {
-            return index;
-        }
-        if let Some(index) = self.current_text_run.take() {
-            self.end_run(index, events);
-        }
-        let index = self.push_run(RunKind::Thinking, events);
-        self.current_thinking_run = Some(index);
-        index
-    }
-
-    fn begin_tool_run(
-        &mut self,
-        provider_index: usize,
-        events: &mut Vec<Result<StreamEvent, StreamError>>,
-    ) -> usize {
-        // A tool event ends the current text or thinking run, so block order
-        // matches delta arrival order.
-        self.end_text_thinking_runs(events);
-        if let Some(index) = self.tool_runs.get(&provider_index) {
-            return *index;
-        }
-        let index = self.push_run(RunKind::Tool, events);
-        self.tool_runs.insert(provider_index, index);
-        index
-    }
-
-    fn emit_tool_live(
-        &mut self,
-        run_index: usize,
-        events: &mut Vec<Result<StreamEvent, StreamError>>,
-    ) {
-        let run = &mut self.runs[run_index];
-        let Some(id) = run.tool_id.clone() else {
-            return;
-        };
-        if !run.tool_announced {
-            let Some(name) = run.tool_name.clone() else {
-                return;
-            };
-            if !run.live_started {
-                run.live_started = true;
-                events.push(Ok(StreamEvent::ContentBlockStart {
-                    index: run_index,
-                    block_type: ContentBlockType::ToolUse,
-                }));
-            }
-            run.tool_announced = true;
-            events.push(Ok(StreamEvent::Delta(StreamDelta::ToolUseStart {
-                id: ToolCallId::new(id.as_str()),
-                name,
-            })));
-        }
-        for fragment in run.pending_arguments.drain(..) {
-            events.push(Ok(StreamEvent::Delta(StreamDelta::ToolInputDelta {
-                id: ToolCallId::new(id.as_str()),
-                partial_json: fragment,
-            })));
-        }
-    }
 }
 
 /// Finalize a clean Chat stream as authoritative indexed blocks. The adapter
@@ -848,20 +646,7 @@ fn finalize_chat_stream(state: &StreamState) -> Vec<Result<StreamEvent, StreamEr
 
     // Close each live block in run order before emitting the authoritative
     // sequence.
-    for (index, run) in state.runs.iter().enumerate() {
-        if run.live_started && !run.live_stopped {
-            events.push(Ok(StreamEvent::ContentBlockStop { index }));
-        }
-    }
-
-    let blocks: Vec<ContentBlock> = state
-        .runs
-        .iter()
-        .filter_map(Run::to_content_block)
-        .collect();
-    for (index, block) in blocks.into_iter().enumerate() {
-        events.push(Ok(StreamEvent::BlockComplete { index, block }));
-    }
+    state.runs.finish(&mut events);
 
     events.push(Ok(StreamEvent::Completed {
         metadata: CompletionMetadata {
@@ -925,61 +710,40 @@ fn parse_openai_chunk(
             _ => None,
         };
         if let Some(rc) = reasoning_text {
-            let run_index = state.begin_thinking_run(&mut events);
-            state.runs[run_index].text.push_str(rc);
-            events.push(Ok(StreamEvent::Delta(StreamDelta::ThinkingDelta {
-                thinking: rc.clone(),
-            })));
+            state.runs.push_thinking(rc, &mut events);
         }
 
         // Text content
         if let Some(ref content) = delta.inner.content {
             if !content.is_empty() {
-                let run_index = state.begin_text_run(&mut events);
-                state.runs[run_index].text.push_str(content);
-                events.push(Ok(StreamEvent::Delta(StreamDelta::TextDelta {
-                    text: content.clone(),
-                })));
+                state.runs.push_text(content, &mut events);
             }
         }
 
         // Tool calls
         if let Some(ref tool_calls) = delta.inner.tool_calls {
             for tc in tool_calls {
-                let tc_index = tc.index as usize;
-                let run_index = state.begin_tool_run(tc_index, &mut events);
-
-                {
-                    let run = &mut state.runs[run_index];
-                    if let Some(ref id) = tc.id {
-                        run.tool_id = Some(id.clone());
-                    }
-
-                    if let Some(ref function) = tc.function {
-                        if let Some(ref name) = function.name {
-                            let name = match ToolName::new(name) {
-                                Ok(name) => name,
-                                Err(e) => {
-                                    events.push(Err(StreamError::Deserialize {
-                                        message: format!("invalid OpenAI tool name: {e}"),
-                                        raw_data: None,
-                                    }));
-                                    continue;
-                                }
-                            };
-                            run.tool_name = Some(name);
+                let name = match tc.function.as_ref().and_then(|f| f.name.as_deref()) {
+                    Some(name) => match ToolName::new(name) {
+                        Ok(name) => Some(name),
+                        Err(e) => {
+                            events.push(Err(StreamError::Deserialize {
+                                message: format!("invalid OpenAI tool name: {e}"),
+                                raw_data: None,
+                            }));
+                            continue;
                         }
-
-                        if let Some(ref args) = function.arguments {
-                            if !args.is_empty() {
-                                run.tool_arguments.push_str(args);
-                                run.pending_arguments.push(args.clone());
-                            }
-                        }
-                    }
-                }
-
-                state.emit_tool_live(run_index, &mut events);
+                    },
+                    None => None,
+                };
+                let arguments = tc.function.as_ref().and_then(|f| f.arguments.as_deref());
+                state.runs.push_tool_delta(
+                    tc.index as usize,
+                    tc.id.as_deref(),
+                    name.as_ref(),
+                    arguments,
+                    &mut events,
+                );
             }
         }
 
@@ -1015,6 +779,8 @@ fn parse_openai_chunk(
 mod tests {
     use super::*;
     use crate::config::OpenAiConfig;
+    use crate::streaming::StreamDelta;
+    use crate::types::ToolCallId;
 
     fn text_chunk(content: &str) -> ReasoningAwareChunk {
         serde_json::from_value(serde_json::json!({

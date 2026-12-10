@@ -345,7 +345,7 @@ impl CollectedResponse {
     ///
     /// This should be called when the stream ends (e.g., on `Completed`) to ensure
     /// any accumulated content that wasn't explicitly closed with `ContentBlockStop`
-    /// is captured. Some providers (e.g., OpenRouter) don't emit `ContentBlockStop`.
+    /// is captured. Some providers do not emit `ContentBlockStop`.
     pub fn flush_pending(&mut self) {
         self.content.append(&mut self.pending_reasoning);
         if !self.pending_text.is_empty() {

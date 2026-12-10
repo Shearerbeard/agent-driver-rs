@@ -3,7 +3,6 @@
 //! OpenRouter provides access to multiple LLM providers through a unified API.
 //! Uses OpenAI-compatible format with SSE streaming.
 
-use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 
@@ -14,12 +13,10 @@ use serde_json::Value as JsonValue;
 
 use crate::config::OpenRouterConfig;
 use crate::error::{AuthErrorKind, ProviderError, StreamError, StreamErrorKind};
-use crate::streaming::{
-    CompletionMetadata, ContentBlockType, StopReason, StreamDelta, StreamEvent, StreamHandle,
-    TokenUsage,
-};
+use crate::provider::ordered_runs::OrderedRuns;
+use crate::streaming::{CompletionMetadata, StopReason, StreamEvent, StreamHandle, TokenUsage};
 use crate::tool::ToolFormat;
-use crate::types::{ContentBlock, ModelId, ToolCallId, ToolName};
+use crate::types::{ContentBlock, ModelId, ToolName};
 
 use super::{
     CompletionRequest, ModelInfo, Provider, ProviderCapabilities, ProviderContext, ProviderInfo,
@@ -366,8 +363,9 @@ impl Provider for OpenRouterProvider {
 ///
 /// Uses the shared [`buffered_sse_stream`](super::stream_adapter::buffered_sse_stream)
 /// adapter with OpenRouter-specific event parsing. OpenRouter uses `"[DONE]"` as
-/// its stream termination marker; the `on_done` callback emits a `Completed` event
-/// with the model, stop reason, and usage accumulated in state.
+/// its stream termination marker; finalization emits the authoritative block
+/// sequence and a `Completed` event with the model, stop reason, and usage
+/// accumulated in state.
 fn create_openrouter_stream(
     event_source: EventSource,
     cancellation: tokio_util::sync::CancellationToken,
@@ -377,16 +375,9 @@ fn create_openrouter_stream(
         cancellation,
         StreamState::default(),
         Some("[DONE]"),
+        true, // OpenRouter may close without the done marker.
         parse_openrouter_event,
-        |state| {
-            Some(StreamEvent::Completed {
-                metadata: CompletionMetadata {
-                    model: state.model.clone(),
-                    stop_reason: state.stop_reason,
-                    usage: state.usage,
-                },
-            })
-        },
+        finalize_openrouter_stream,
     )
 }
 
@@ -396,9 +387,22 @@ struct StreamState {
     model: Option<ModelId>,
     stop_reason: Option<StopReason>,
     usage: Option<TokenUsage>,
-    /// Track tool call IDs per index for parallel tool calls
-    tool_call_ids: HashMap<usize, String>,
+    runs: OrderedRuns,
     started: bool,
+}
+
+/// Finalize a clean OpenRouter stream as authoritative indexed blocks.
+fn finalize_openrouter_stream(state: &StreamState) -> Vec<Result<StreamEvent, StreamError>> {
+    let mut events = Vec::new();
+    state.runs.finish(&mut events);
+    events.push(Ok(StreamEvent::Completed {
+        metadata: CompletionMetadata {
+            model: state.model.clone(),
+            stop_reason: state.stop_reason,
+            usage: state.usage,
+        },
+    }));
+    events
 }
 
 /// Parse an OpenRouter SSE event (OpenAI-compatible format)
@@ -414,7 +418,22 @@ fn parse_openrouter_event(
         }
     };
 
-    let mut events = Vec::new();
+    if let Some(error) = &parsed.error {
+        return Some(Err(StreamError::ConnectionLost {
+            kind: StreamErrorKind::ProviderError,
+            message: error
+                .message
+                .clone()
+                .unwrap_or_else(|| "OpenRouter stream error".to_owned()),
+        }));
+    }
+
+    let Some(choices) = &parsed.choices else {
+        tracing::warn!(data = %data, "OpenRouter SSE chunk missing choices");
+        return None;
+    };
+
+    let mut events: Vec<Result<StreamEvent, StreamError>> = Vec::new();
 
     // Track model
     if state.model.is_none() {
@@ -424,20 +443,16 @@ fn parse_openrouter_event(
     // Send started event on first chunk
     if !state.started {
         state.started = true;
-        events.push(StreamEvent::Started {
+        events.push(Ok(StreamEvent::Started {
             metadata: CompletionMetadata {
                 model: ModelId::new(&parsed.model).ok(),
                 stop_reason: None,
                 usage: None,
             },
-        });
-        events.push(StreamEvent::ContentBlockStart {
-            index: 0,
-            block_type: ContentBlockType::Text,
-        });
+        }));
     }
 
-    for choice in &parsed.choices {
+    for choice in choices {
         // Check finish reason
         if let Some(ref reason) = choice.finish_reason {
             state.stop_reason = Some(match reason.as_str() {
@@ -466,17 +481,13 @@ fn parse_openrouter_event(
                         .filter(|text| !text.is_empty())
                 })
             {
-                events.push(StreamEvent::Delta(StreamDelta::ThinkingDelta {
-                    thinking: reasoning.clone(),
-                }));
+                state.runs.push_thinking(reasoning, &mut events);
             }
 
             // Text content
             if let Some(ref content) = delta.content {
                 if !content.is_empty() {
-                    events.push(StreamEvent::Delta(StreamDelta::TextDelta {
-                        text: content.clone(),
-                    }));
+                    state.runs.push_text(content, &mut events);
                 }
             }
 
@@ -490,49 +501,26 @@ fn parse_openrouter_event(
                         }));
                     };
 
-                    // Tool call start: store ID per index
-                    if let Some(ref id) = tc.id {
-                        state.tool_call_ids.insert(tc_index, id.clone());
-                    }
-
-                    if let Some(ref function) = tc.function {
-                        // Function name (tool start)
-                        if let Some(ref name) = function.name {
-                            let name = match ToolName::new(name) {
-                                Ok(name) => name,
-                                Err(e) => {
-                                    return Some(Err(StreamError::Deserialize {
-                                        message: format!("invalid OpenRouter tool name: {e}"),
-                                        raw_data: Some(data.to_owned()),
-                                    }));
-                                }
-                            };
-
-                            events.push(StreamEvent::ContentBlockStart {
-                                index: tc_index,
-                                block_type: ContentBlockType::ToolUse,
-                            });
-
-                            if let Some(id) = state.tool_call_ids.get(&tc_index) {
-                                events.push(StreamEvent::Delta(StreamDelta::ToolUseStart {
-                                    id: ToolCallId::new(id),
-                                    name,
+                    let name = match tc.function.as_ref().and_then(|f| f.name.as_deref()) {
+                        Some(name) => match ToolName::new(name) {
+                            Ok(name) => Some(name),
+                            Err(e) => {
+                                return Some(Err(StreamError::Deserialize {
+                                    message: format!("invalid OpenRouter tool name: {e}"),
+                                    raw_data: Some(data.to_owned()),
                                 }));
                             }
-                        }
-
-                        // Function arguments (tool input delta)
-                        if let Some(ref args) = function.arguments {
-                            if !args.is_empty() {
-                                if let Some(id) = state.tool_call_ids.get(&tc_index) {
-                                    events.push(StreamEvent::Delta(StreamDelta::ToolInputDelta {
-                                        id: ToolCallId::new(id),
-                                        partial_json: args.clone(),
-                                    }));
-                                }
-                            }
-                        }
-                    }
+                        },
+                        None => None,
+                    };
+                    let arguments = tc.function.as_ref().and_then(|f| f.arguments.as_deref());
+                    state.runs.push_tool_delta(
+                        tc_index,
+                        tc.id.as_deref(),
+                        name.as_ref(),
+                        arguments,
+                        &mut events,
+                    );
                 }
             }
         }
@@ -549,7 +537,7 @@ fn parse_openrouter_event(
     if events.is_empty() {
         None
     } else {
-        Some(Ok(events))
+        Some(events.into_iter().collect())
     }
 }
 
@@ -559,8 +547,14 @@ fn parse_openrouter_event(
 struct OpenRouterStreamChunk {
     #[serde(default)]
     model: String,
-    choices: Vec<ChunkChoice>,
+    choices: Option<Vec<ChunkChoice>>,
     usage: Option<UsageData>,
+    error: Option<OpenRouterError>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenRouterError {
+    message: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -600,9 +594,517 @@ struct UsageData {
 mod tests {
     use super::*;
     use crate::config::{ApiKey, OpenRouterModel};
-    use crate::types::{CorrelationId, MaxTokens, Message, Role};
+    use crate::streaming::{CollectedResponse, ContentBlockType, StreamDelta};
+    use crate::types::{CorrelationId, MaxTokens, Message, Role, ToolCallId};
+    use futures::StreamExt as _;
     use serde_json::json;
+    use std::sync::{Arc, Mutex};
     use tokio_util::sync::CancellationToken;
+
+    use crate::provider::stream_adapter::test_support::serve_sse;
+
+    async fn sse_handle(body: String) -> StreamHandle {
+        let url = serve_sse(body).await;
+        let request = reqwest::Client::new()
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body("{}");
+        let event_source = EventSource::new(request).expect("fixture event source must build");
+        let cancellation = CancellationToken::new();
+        let stream = create_openrouter_stream(event_source, cancellation.clone());
+        StreamHandle::new(Box::pin(stream), cancellation, CorrelationId::generate())
+    }
+
+    /// Drive the production native stream through a loopback fixture.
+    async fn collect_sse(body: String) -> CollectedResponse {
+        sse_handle(body)
+            .await
+            .collect()
+            .await
+            .expect("native fixture stream must collect")
+    }
+
+    fn sse_body(chunks: &[JsonValue], done: bool) -> String {
+        let mut body = String::new();
+        for chunk in chunks {
+            body.push_str("data: ");
+            body.push_str(&chunk.to_string());
+            body.push_str("\n\n");
+        }
+        if done {
+            body.push_str("data: [DONE]\n\n");
+        }
+        body
+    }
+
+    #[derive(Debug)]
+    struct ObservedStream {
+        response: CollectedResponse,
+        events: Vec<String>,
+    }
+
+    #[allow(
+        clippy::wildcard_enum_match_arm,
+        reason = "StreamEvent and StreamDelta are non-exhaustive; future events are observed as other"
+    )]
+    fn event_label(event: &StreamEvent) -> String {
+        match event {
+            StreamEvent::Started { .. } => "started".to_owned(),
+            StreamEvent::ContentBlockStart { index, block_type } => {
+                format!("block-start:{index}:{block_type:?}")
+            }
+            StreamEvent::ContentBlockStop { index } => format!("block-stop:{index}"),
+            StreamEvent::Delta(StreamDelta::TextDelta { text }) => format!("text:{text}"),
+            StreamEvent::Delta(StreamDelta::ThinkingDelta { thinking }) => {
+                format!("thinking:{thinking}")
+            }
+            StreamEvent::Delta(StreamDelta::ToolUseStart { id, name }) => {
+                format!("tool-start:{id}:{name}")
+            }
+            StreamEvent::Delta(StreamDelta::ToolInputDelta { id, partial_json }) => {
+                format!("tool-input:{id}:{partial_json}")
+            }
+            StreamEvent::Completed { .. } => "completed".to_owned(),
+            _ => "other".to_owned(),
+        }
+    }
+
+    /// Drive the production native stream while observing every event.
+    async fn observe_sse(body: String) -> ObservedStream {
+        let handle = sse_handle(body).await;
+        let cancellation = handle.cancellation_token().clone();
+        let correlation_id = handle.correlation_id();
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let sink_for_stream = Arc::clone(&sink);
+        let stream = Box::pin(handle.into_stream().inspect(move |item| {
+            if let Ok(event) = item {
+                sink_for_stream
+                    .lock()
+                    .expect("event observation sink poisoned")
+                    .push(event_label(event));
+            }
+        }));
+        let handle = StreamHandle::new(stream, cancellation, correlation_id);
+        let response = handle
+            .collect()
+            .await
+            .expect("native fixture stream must collect");
+        let events = sink
+            .lock()
+            .expect("event observation sink poisoned")
+            .clone();
+        ObservedStream { response, events }
+    }
+
+    fn chunk(delta: JsonValue, finish_reason: Option<&str>) -> JsonValue {
+        json!({
+            "model": "openrouter/fixture",
+            "choices": [{
+                "index": 0,
+                "delta": delta,
+                "finish_reason": finish_reason,
+            }],
+        })
+    }
+
+    fn tool_use(id: &str, name: &str, input: JsonValue) -> ContentBlock {
+        ContentBlock::ToolUse {
+            id: ToolCallId::new(id),
+            name: ToolName::new(name).expect("hardcoded valid tool name"),
+            input,
+        }
+    }
+
+    fn tool_calls_wire(id: &str, name: &str, arguments: &str) -> JsonValue {
+        json!([{
+            "id": id,
+            "type": "function",
+            "function": {
+                "name": name,
+                "arguments": arguments,
+            },
+        }])
+    }
+
+    #[tokio::test]
+    async fn native_interleaved_reasoning_and_text_collect_in_arrival_order() {
+        let body = sse_body(
+            &[
+                chunk(json!({ "reasoning": "R-ONE" }), None),
+                chunk(json!({ "content": "T-ONE" }), None),
+                chunk(json!({ "reasoning": "R-TWO" }), None),
+                chunk(json!({ "content": "T-TWO" }), None),
+                chunk(json!({}), Some("stop")),
+            ],
+            true,
+        );
+        let response = collect_sse(body).await;
+
+        assert_eq!(
+            response.content,
+            vec![
+                ContentBlock::Thinking {
+                    text: "R-ONE".to_owned(),
+                },
+                ContentBlock::Text {
+                    text: "T-ONE".to_owned(),
+                },
+                ContentBlock::Thinking {
+                    text: "R-TWO".to_owned(),
+                },
+                ContentBlock::Text {
+                    text: "T-TWO".to_owned(),
+                },
+            ],
+            "native collection must keep interleaved reasoning and text in arrival order",
+        );
+        assert_eq!(
+            response.text(),
+            "T-ONET-TWO",
+            "visible text must contain only text deltas",
+        );
+        assert_eq!(
+            response.thinking(),
+            "R-ONER-TWO",
+            "thinking must contain only reasoning deltas",
+        );
+
+        let history = vec![
+            Message::user("interleave"),
+            Message::new(Role::Assistant, response.content),
+        ];
+        let saved = serde_json::to_string(&history).expect("history must serialize");
+        let reloaded: Vec<Message> =
+            serde_json::from_str(&saved).expect("saved history must deserialize");
+        assert_eq!(
+            reloaded, history,
+            "serde round-trip must preserve ordered assistant blocks",
+        );
+
+        let mut next_messages = reloaded;
+        next_messages.push(Message::user("next"));
+        let body = fixture_provider().build_request_body(&CompletionRequest::new(
+            ModelId::new("openrouter/fixture").unwrap(),
+            next_messages,
+        ));
+        assert_eq!(
+            body["messages"][1],
+            json!({
+                "role": "assistant",
+                "content": "T-ONET-TWO",
+                "reasoning": "R-ONER-TWO",
+            }),
+            "native replay must keep the visible answer and plaintext reasoning separate",
+        );
+        assert_eq!(
+            body["messages"][2],
+            json!({ "role": "user", "content": "next" }),
+            "native replay must keep the caller's appended user turn",
+        );
+    }
+
+    #[tokio::test]
+    async fn native_parallel_late_tool_ids_keep_live_start_adjacent_and_final_order() {
+        let body = sse_body(
+            &[
+                chunk(
+                    json!({
+                        "tool_calls": [{
+                            "index": 0,
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": "{\"path\":\"/a\"}",
+                            },
+                        }],
+                    }),
+                    None,
+                ),
+                chunk(
+                    json!({
+                        "tool_calls": [{
+                            "index": 1,
+                            "type": "function",
+                            "function": {
+                                "name": "list_dir",
+                                "arguments": "{\"path\":\"/b\"}",
+                            },
+                        }],
+                    }),
+                    None,
+                ),
+                chunk(
+                    json!({
+                        "tool_calls": [{
+                            "index": 2,
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": "{\"path\":\"/never\"}",
+                            },
+                        }],
+                    }),
+                    None,
+                ),
+                chunk(
+                    json!({ "tool_calls": [{ "index": 1, "id": "call_b" }] }),
+                    None,
+                ),
+                chunk(
+                    json!({ "tool_calls": [{ "index": 0, "id": "call_a" }] }),
+                    None,
+                ),
+                chunk(json!({}), Some("tool_calls")),
+            ],
+            true,
+        );
+        let observed = observe_sse(body).await;
+
+        assert_eq!(
+            observed.response.content,
+            vec![
+                tool_use("call_a", "read_file", json!({ "path": "/a" })),
+                tool_use("call_b", "list_dir", json!({ "path": "/b" })),
+            ],
+            "authoritative final order must remain first-seen: A then B",
+        );
+
+        let events = &observed.events;
+        let b_start = events
+            .iter()
+            .position(|event| event == "block-start:1:ToolUse")
+            .expect("B must emit a live tool start");
+        let b_tool = events
+            .iter()
+            .position(|event| event == "tool-start:call_b:list_dir")
+            .expect("B must emit ToolUseStart");
+        assert_eq!(
+            b_start + 1,
+            b_tool,
+            "B's ContentBlockStart must be adjacent to B's ToolUseStart, got: {events:?}",
+        );
+
+        let a_start = events
+            .iter()
+            .position(|event| event == "block-start:0:ToolUse")
+            .expect("A must emit a live tool start");
+        let a_tool = events
+            .iter()
+            .position(|event| event == "tool-start:call_a:read_file")
+            .expect("A must emit ToolUseStart");
+        assert_eq!(
+            a_start + 1,
+            a_tool,
+            "A's ContentBlockStart must be adjacent to A's ToolUseStart, got: {events:?}",
+        );
+        assert!(
+            b_start < a_start,
+            "reverse announcement order must start B before A, got: {events:?}",
+        );
+        assert!(
+            !events.iter().any(|event| event == "block-start:2:ToolUse"),
+            "a never-announced call must not emit a live tool start, got: {events:?}",
+        );
+        assert!(
+            !events.iter().any(|event| event == "block-stop:2"),
+            "a never-announced call must not emit an unmatched tool stop, got: {events:?}",
+        );
+
+        let history = vec![
+            Message::user("parallel late ids"),
+            Message::new(Role::Assistant, observed.response.content),
+        ];
+        let mut next_messages = serde_json::from_str::<Vec<Message>>(
+            &serde_json::to_string(&history).expect("history must serialize"),
+        )
+        .expect("saved history must deserialize");
+        next_messages.push(Message::user("next"));
+        let body = fixture_provider().build_request_body(&CompletionRequest::new(
+            ModelId::new("openrouter/fixture").unwrap(),
+            next_messages,
+        ));
+        let assistant = &body["messages"][1];
+        assert_eq!(
+            assistant["tool_calls"],
+            json!([
+                {
+                    "id": "call_a",
+                    "type": "function",
+                    "function": {
+                        "name": "read_file",
+                        "arguments": "{\"path\":\"/a\"}",
+                    },
+                },
+                {
+                    "id": "call_b",
+                    "type": "function",
+                    "function": {
+                        "name": "list_dir",
+                        "arguments": "{\"path\":\"/b\"}",
+                    },
+                },
+            ]),
+            "native replay must keep first-seen tool order and complete arguments",
+        );
+        assert!(
+            assistant.get("reasoning").is_none() && assistant.get("content").is_none(),
+            "a tool-only turn must not invent visible or reasoning content, got: {assistant}",
+        );
+    }
+
+    #[tokio::test]
+    async fn native_error_envelope_surfaces_provider_error() {
+        for (name, chunks) in [
+            (
+                "error without choices",
+                vec![json!({ "error": { "message": "upstream failed" } })],
+            ),
+            (
+                "error alongside choices",
+                vec![json!({
+                    "model": "openrouter/fixture",
+                    "choices": [{
+                        "index": 0,
+                        "delta": { "content": "PARTIAL" },
+                        "finish_reason": null,
+                    }],
+                    "error": { "message": "upstream failed" },
+                })],
+            ),
+        ] {
+            let body = sse_body(&chunks, false);
+            let result = sse_handle(body).await.collect().await;
+
+            assert!(
+                matches!(
+                    result,
+                    Err(StreamError::ConnectionLost {
+                        kind: StreamErrorKind::ProviderError,
+                        ref message,
+                        ..
+                    }) if message == "upstream failed"
+                ),
+                "{name} must surface the provider error, got: {result:?}",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn native_raw_cancellation_preempts_queued_completion() {
+        let body = sse_body(
+            &[
+                chunk(json!({ "content": "TEXT" }), None),
+                chunk(json!({}), Some("stop")),
+            ],
+            true,
+        );
+        let url = serve_sse(body).await;
+        let request = reqwest::Client::new()
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body("{}");
+        let event_source = EventSource::new(request).expect("fixture event source must build");
+        let cancellation = CancellationToken::new();
+        let mut stream = Box::pin(create_openrouter_stream(event_source, cancellation.clone()));
+
+        let mut saw_stop = false;
+        while let Some(item) = stream.next().await {
+            let event = item.expect("fixture stream must yield events");
+            if matches!(event, StreamEvent::ContentBlockStop { .. }) {
+                saw_stop = true;
+                cancellation.cancel();
+                break;
+            }
+        }
+
+        assert!(saw_stop, "fixture must reach a content block stop");
+        assert!(
+            stream.next().await.is_none(),
+            "cancellation after a block stop must preempt queued terminal events",
+        );
+    }
+
+    #[tokio::test]
+    async fn native_clean_eof_finalizes_metadata_and_tool_order() {
+        let body = sse_body(
+            &[
+                chunk(
+                    json!({
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "call_eof",
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": "{\"path\":\"/eof\"}",
+                            },
+                        }],
+                    }),
+                    None,
+                ),
+                chunk(json!({ "content": "VISIBLE" }), None),
+                json!({
+                    "model": "openrouter/fixture",
+                    "choices": [],
+                    "usage": {
+                        "prompt_tokens": 7,
+                        "completion_tokens": 3,
+                    },
+                }),
+            ],
+            false,
+        );
+        let response = collect_sse(body).await;
+
+        assert_eq!(
+            response.content,
+            vec![
+                tool_use("call_eof", "read_file", json!({ "path": "/eof" })),
+                ContentBlock::Text {
+                    text: "VISIBLE".to_owned(),
+                },
+            ],
+            "clean EOF must finalize tool and text in start order",
+        );
+        assert_eq!(
+            response.metadata.model,
+            Some(ModelId::new("openrouter/fixture").unwrap()),
+            "clean EOF must preserve the provider model",
+        );
+        let usage = response
+            .metadata
+            .usage
+            .expect("clean EOF must preserve token usage");
+        assert_eq!(
+            (usage.input_tokens, usage.output_tokens),
+            (7, 3),
+            "clean EOF must preserve token usage",
+        );
+
+        let history = vec![
+            Message::user("clean eof"),
+            Message::new(Role::Assistant, response.content),
+        ];
+        let mut next_messages = serde_json::from_str::<Vec<Message>>(
+            &serde_json::to_string(&history).expect("history must serialize"),
+        )
+        .expect("saved history must deserialize");
+        next_messages.push(Message::user("next"));
+        let body = fixture_provider().build_request_body(&CompletionRequest::new(
+            ModelId::new("openrouter/fixture").unwrap(),
+            next_messages,
+        ));
+        let assistant = &body["messages"][1];
+        assert_eq!(
+            assistant["tool_calls"],
+            tool_calls_wire("call_eof", "read_file", "{\"path\":\"/eof\"}"),
+            "clean-EOF replay must keep the complete tool argument value",
+        );
+        assert_eq!(
+            assistant["content"], "VISIBLE",
+            "clean-EOF replay must keep the visible answer",
+        );
+    }
 
     fn fixture_provider() -> OpenRouterProvider {
         OpenRouterProvider::new(OpenRouterConfig {
@@ -652,6 +1154,10 @@ mod tests {
                 ..Default::default()
             };
             let events = parse_openrouter_event(&data, &mut state).unwrap().unwrap();
+            let deltas: Vec<_> = events
+                .into_iter()
+                .filter(|event| matches!(event, StreamEvent::Delta(_)))
+                .collect();
             let mut expected = Vec::new();
             if let Some(text) = thinking {
                 expected.push(StreamEvent::Delta(StreamDelta::ThinkingDelta {
@@ -661,7 +1167,7 @@ mod tests {
             expected.push(StreamEvent::Delta(StreamDelta::TextDelta {
                 text: "answer".to_owned(),
             }));
-            assert_eq!(format!("{events:?}"), format!("{expected:?}"), "{delta}");
+            assert_eq!(format!("{deltas:?}"), format!("{expected:?}"), "{delta}");
         }
     }
 
@@ -683,7 +1189,7 @@ mod tests {
             },
             StreamEvent::ContentBlockStart {
                 index: 0,
-                block_type: ContentBlockType::Text,
+                block_type: ContentBlockType::Thinking,
             },
             StreamEvent::Delta(StreamDelta::ThinkingDelta {
                 thinking: "plan".to_owned(),
@@ -788,7 +1294,7 @@ mod tests {
             },
             StreamEvent::ContentBlockStart {
                 index: 0,
-                block_type: ContentBlockType::Text,
+                block_type: ContentBlockType::Thinking,
             },
             StreamEvent::Delta(StreamDelta::ThinkingDelta {
                 thinking: "plan ".to_owned(),
@@ -796,11 +1302,17 @@ mod tests {
             StreamEvent::Delta(StreamDelta::ThinkingDelta {
                 thinking: "more".to_owned(),
             }),
+            StreamEvent::ContentBlockStop { index: 0 },
+            StreamEvent::ContentBlockStart {
+                index: 1,
+                block_type: ContentBlockType::Text,
+            },
             StreamEvent::Delta(StreamDelta::TextDelta {
                 text: "answer".to_owned(),
             }),
+            StreamEvent::ContentBlockStop { index: 1 },
             StreamEvent::ContentBlockStart {
-                index: 0,
+                index: 2,
                 block_type: ContentBlockType::ToolUse,
             },
             StreamEvent::Delta(StreamDelta::ToolUseStart {
@@ -813,15 +1325,13 @@ mod tests {
             }),
         ];
         assert_eq!(format!("{events:?}"), format!("{expected:?}"));
-        events.push(StreamEvent::Completed {
-            metadata: CompletionMetadata {
-                model: state.model,
-                stop_reason: state.stop_reason,
-                usage: state.usage,
-            },
-        });
         let response = StreamHandle::new(
-            Box::pin(futures::stream::iter(events.into_iter().map(Ok))),
+            Box::pin(futures::stream::iter(
+                events
+                    .into_iter()
+                    .map(Ok)
+                    .chain(finalize_openrouter_stream(&state)),
+            )),
             CancellationToken::new(),
             CorrelationId::generate(),
         )
@@ -831,8 +1341,8 @@ mod tests {
         assert_eq!(
             response.content,
             vec![
-                ContentBlock::text("answer"),
                 ContentBlock::thinking("plan more"),
+                ContentBlock::text("answer"),
                 ContentBlock::ToolUse {
                     id: ToolCallId::new("call_1"),
                     name: ToolName::new("lookup").unwrap(),

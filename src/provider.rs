@@ -2,6 +2,7 @@
 //!
 //! This module defines the core `Provider` trait that all LLM providers implement.
 
+pub(crate) mod ordered_runs;
 mod retry;
 pub(crate) mod stream_adapter;
 

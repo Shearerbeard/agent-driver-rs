@@ -162,11 +162,9 @@ with `allow`, `deny`, and `require_primary` fields for routing control.
 **Gotchas:**
 - **Model names must be in `provider/model` format** (i.e., they must contain
   a `/`). Config validation enforces this for custom model strings.
-- **May not emit `ContentBlockStop` events.** The library handles this by
-  calling `flush_pending()` on `CollectedResponse` when the stream ends, which
-  captures any accumulated content that was not explicitly closed. The
-  `CollectedResponse::apply_delta(ToolUseStart { .. })` method also auto-finalises
-  any previous pending tool use block, handling interleaved tool calls gracefully.
+- **Finalizes on `[DONE]` or a clean stream close.** Text, thinking, and tool
+  blocks follow delta arrival order. A tool id may arrive after its name or
+  arguments, and parallel calls stay in first-seen order.
 - **Uses the same SSE format as Anthropic** but with OpenAI-compatible tool
   serialization (`ToolFormat::OpenAi`).
 

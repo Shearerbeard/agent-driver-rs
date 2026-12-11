@@ -33,7 +33,7 @@ dotenvy = "0.15"
 url = { version = "2", features = ["serde"] }
 
 # Serialization
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 
 # HTTP

@@ -321,9 +321,10 @@ fn create_anthropic_stream(
         event_source,
         cancellation,
         StreamState::default(),
-        None, // Anthropic has no done marker
+        None,  // Anthropic has no done marker
+        false, // A closed stream is an error for Anthropic.
         parse_anthropic_event,
-        |_state| None, // No done marker → no final event
+        |_state| Vec::new(), // No done marker: no final events
     )
 }
 
@@ -735,6 +736,37 @@ mod tests {
     fn parse_malformed_json_returns_none() {
         let mut state = StreamState::default();
         assert!(parse_anthropic_event("not json", &mut state).is_none());
+    }
+
+    #[tokio::test]
+    async fn clean_stream_close_stays_a_connection_error() {
+        use crate::provider::stream_adapter::test_support::serve_sse;
+        use crate::types::CorrelationId;
+        use tokio_util::sync::CancellationToken;
+
+        let url = serve_sse(String::new()).await;
+        let request = reqwest::Client::new()
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body("{}");
+        let event_source = EventSource::new(request).expect("fixture event source must build");
+        let stream = create_anthropic_stream(event_source, CancellationToken::new());
+        let result = StreamHandle::new(
+            Box::pin(stream),
+            CancellationToken::new(),
+            CorrelationId::generate(),
+        )
+        .collect()
+        .await;
+
+        assert!(
+            matches!(
+                result,
+                Err(StreamError::ConnectionLost { ref message, .. })
+                    if message == "Stream ended"
+            ),
+            "a closed Anthropic stream must stay an error, got: {result:?}",
+        );
     }
 }
 

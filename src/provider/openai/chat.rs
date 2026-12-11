@@ -98,6 +98,7 @@ fn joined_visible_text(content: &[ContentBlock], separator: &str) -> String {
             | ContentBlock::RedactedThinking { .. }
             | ContentBlock::OpaqueReasoning { .. }
             | ContentBlock::EncryptedReasoning { .. }
+            | ContentBlock::OpenRouterReasoningDetails { .. }
             | ContentBlock::ToolUse { .. }
             | ContentBlock::ToolResult { .. } => None,
         })
@@ -123,6 +124,7 @@ fn plaintext_reasoning(content: &[ContentBlock]) -> String {
             | ContentBlock::RedactedThinking { .. }
             | ContentBlock::OpaqueReasoning { .. }
             | ContentBlock::EncryptedReasoning { .. }
+            | ContentBlock::OpenRouterReasoningDetails { .. }
             | ContentBlock::ToolUse { .. }
             | ContentBlock::ToolResult { .. } => {}
         }
@@ -148,6 +150,7 @@ fn tool_calls_json(content: &[ContentBlock]) -> Vec<JsonValue> {
             | ContentBlock::RedactedThinking { .. }
             | ContentBlock::OpaqueReasoning { .. }
             | ContentBlock::EncryptedReasoning { .. }
+            | ContentBlock::OpenRouterReasoningDetails { .. }
             | ContentBlock::ToolResult { .. } => None,
         })
         .collect()
@@ -186,6 +189,7 @@ impl OpenAiProvider {
                             | ContentBlock::RedactedThinking { .. }
                             | ContentBlock::OpaqueReasoning { .. }
                             | ContentBlock::EncryptedReasoning { .. }
+                            | ContentBlock::OpenRouterReasoningDetails { .. }
                             | ContentBlock::ToolUse { .. }
                             | ContentBlock::ToolResult { .. } => None,
                         })
@@ -218,6 +222,7 @@ impl OpenAiProvider {
                             ContentBlock::RedactedThinking { .. }
                             | ContentBlock::OpaqueReasoning { .. }
                             | ContentBlock::EncryptedReasoning { .. }
+                            | ContentBlock::OpenRouterReasoningDetails { .. }
                             | ContentBlock::ToolUse { .. }
                             | ContentBlock::ToolResult { .. } => None,
                         })
@@ -238,6 +243,7 @@ impl OpenAiProvider {
                             | ContentBlock::RedactedThinking { .. }
                             | ContentBlock::OpaqueReasoning { .. }
                             | ContentBlock::EncryptedReasoning { .. }
+                            | ContentBlock::OpenRouterReasoningDetails { .. }
                             | ContentBlock::ToolResult { .. } => None,
                         })
                         .collect();

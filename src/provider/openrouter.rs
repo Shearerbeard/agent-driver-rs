@@ -188,12 +188,16 @@ impl OpenRouterProvider {
         if msg.role == crate::types::Role::Assistant {
             let mut text = String::new();
             let mut reasoning = String::new();
+            let mut reasoning_details = Vec::new();
             let mut tool_calls = Vec::new();
             for block in &msg.content {
                 match block {
                     ContentBlock::Text { text: part } => text.push_str(part),
                     ContentBlock::Thinking { text: part } => reasoning.push_str(part),
                     ContentBlock::SignedThinking { text: part, .. } => reasoning.push_str(part),
+                    ContentBlock::OpenRouterReasoningDetails { details } => {
+                        reasoning_details.extend(details.iter().cloned());
+                    }
                     ContentBlock::ToolUse { id, name, input } => {
                         tool_calls.push(serde_json::json!({
                             "id": id.as_str(),
@@ -211,7 +215,11 @@ impl OpenRouterProvider {
                 }
             }
 
-            if text.is_empty() && reasoning.is_empty() && tool_calls.is_empty() {
+            if text.is_empty()
+                && reasoning.is_empty()
+                && reasoning_details.is_empty()
+                && tool_calls.is_empty()
+            {
                 return None;
             }
 
@@ -221,6 +229,9 @@ impl OpenRouterProvider {
             }
             if !reasoning.is_empty() {
                 message["reasoning"] = JsonValue::String(reasoning);
+            }
+            if !reasoning_details.is_empty() {
+                message["reasoning_details"] = JsonValue::Array(reasoning_details);
             }
             if !tool_calls.is_empty() {
                 message["tool_calls"] = JsonValue::Array(tool_calls);
@@ -239,6 +250,7 @@ impl OpenRouterProvider {
                 | ContentBlock::RedactedThinking { .. }
                 | ContentBlock::OpaqueReasoning { .. }
                 | ContentBlock::EncryptedReasoning { .. }
+                | ContentBlock::OpenRouterReasoningDetails { .. }
                 | ContentBlock::ToolUse { .. }
                 | ContentBlock::ToolResult { .. } => None,
             })
@@ -484,6 +496,10 @@ fn parse_openrouter_event(
                 state.runs.push_thinking(reasoning, &mut events);
             }
 
+            if let Some(ref details) = delta.reasoning_details {
+                state.runs.push_details(details, &mut events);
+            }
+
             // Text content
             if let Some(ref content) = delta.content {
                 if !content.is_empty() {
@@ -567,6 +583,7 @@ struct ChunkChoice {
 struct DeltaData {
     reasoning: Option<String>,
     reasoning_content: Option<String>,
+    reasoning_details: Option<Vec<JsonValue>>,
     content: Option<String>,
     tool_calls: Option<Vec<ToolCallDelta>>,
 }
@@ -800,6 +817,188 @@ mod tests {
             body["messages"][2],
             json!({ "role": "user", "content": "next" }),
             "native replay must keep the caller's appended user turn",
+        );
+    }
+
+    #[tokio::test]
+    async fn native_reasoning_details_preserve_and_replay() {
+        let first_frame = json!([
+            {
+                "type": "reasoning.text",
+                "text": "PLAN-ONE",
+                "signature": null,
+                "id": "detail-0",
+                "index": 0,
+                "format": "anthropic-claude-v1",
+                "shared_unknown": "first",
+                "fixture_unknown": { "trace": "keep-me" },
+            },
+            {
+                "type": "reasoning.text",
+                "text": "PLAN-TWO",
+                "signature": "sig-fixture",
+                "id": "detail-1",
+                "index": 0,
+                "format": "anthropic-claude-v1",
+                "shared_unknown": "second",
+                "later_unknown": ["kept"],
+            },
+        ]);
+        let second_frame = json!([
+            {
+                "type": "reasoning.text",
+                "text": "PLAN-THREE",
+                "signature": null,
+                "index": 2,
+                "frame_unknown": "third",
+            },
+            {
+                "type": "reasoning.encrypted",
+                "data": "ENCRYPTED-BLOB",
+                "index": 1,
+            },
+        ]);
+        let expected_details: Vec<JsonValue> = first_frame
+            .as_array()
+            .expect("first frame must be an array")
+            .iter()
+            .chain(
+                second_frame
+                    .as_array()
+                    .expect("second frame must be an array"),
+            )
+            .cloned()
+            .collect();
+        let body = sse_body(
+            &[
+                chunk(json!({ "reasoning_details": first_frame }), None),
+                chunk(json!({ "reasoning_details": second_frame }), None),
+                chunk(json!({}), Some("stop")),
+            ],
+            true,
+        );
+        let response = collect_sse(body).await;
+
+        assert_eq!(
+            response.text(),
+            "",
+            "details-only stream must not leak a visible answer",
+        );
+        assert_eq!(
+            response.thinking(),
+            "",
+            "structured details are not plaintext thinking",
+        );
+
+        let [ContentBlock::OpenRouterReasoningDetails { details }] = &response.content[..] else {
+            panic!(
+                "details-only stream must collect one details block, got: {:?}",
+                response.content,
+            );
+        };
+        assert_eq!(
+            details, &expected_details,
+            "native collection must append frame entries unchanged",
+        );
+
+        let blocks = serde_json::to_value(&response.content).expect("content must serialize");
+        assert_eq!(
+            blocks,
+            json!([{
+                "type": "open_router_reasoning_details",
+                "details": expected_details.clone(),
+            }]),
+            "native collection must preserve the ordered details array across frames",
+        );
+
+        let history = vec![
+            Message::user("details"),
+            Message::new(Role::Assistant, response.content),
+        ];
+        let mut next_messages = serde_json::from_str::<Vec<Message>>(
+            &serde_json::to_string(&history).expect("history must serialize"),
+        )
+        .expect("saved history must deserialize");
+        next_messages.push(Message::user("next"));
+        let request_body = fixture_provider().build_request_body(&CompletionRequest::new(
+            ModelId::new("openrouter/fixture").unwrap(),
+            next_messages,
+        ));
+        let assistant = &request_body["messages"][1];
+        assert_eq!(
+            assistant,
+            &json!({
+                "role": "assistant",
+                "reasoning_details": expected_details,
+            }),
+            "native replay must send the original ordered details array",
+        );
+        assert!(
+            assistant.get("content").is_none(),
+            "details-only replay must not invent visible content, got: {assistant}",
+        );
+        assert!(
+            assistant.get("reasoning").is_none(),
+            "structured details must not be flattened into plaintext reasoning, got: {assistant}",
+        );
+        assert_eq!(
+            request_body["messages"][2],
+            json!({ "role": "user", "content": "next" }),
+            "native replay must keep the caller's appended user turn",
+        );
+    }
+
+    #[tokio::test]
+    async fn native_reasoning_details_preserve_large_unknown_numbers() {
+        let body = format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            r#"{"model":"openrouter/fixture","choices":[{"index":0,"delta":{"reasoning_details":[{"type":"reasoning.text","text":"PLAN","index":0,"big_a":18446744073709551616,"big_b":18446744073709551617}]},"finish_reason":null}]}"#,
+            r#"{"model":"openrouter/fixture","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+        );
+        let response = collect_sse(body).await;
+
+        assert_eq!(
+            response.text(),
+            "",
+            "details-only stream must not leak a visible answer",
+        );
+
+        let collected = serde_json::to_string(&response.content).expect("content must serialize");
+        assert!(
+            collected.contains("\"big_a\":18446744073709551616"),
+            "collection must preserve big_a exactly, got: {collected}",
+        );
+        assert!(
+            collected.contains("\"big_b\":18446744073709551617"),
+            "collection must preserve big_b exactly, got: {collected}",
+        );
+
+        let history = vec![
+            Message::user("large numbers"),
+            Message::new(Role::Assistant, response.content),
+        ];
+        let mut next_messages: Vec<Message> =
+            serde_json::from_str(&serde_json::to_string(&history).expect("history must serialize"))
+                .expect("saved history must deserialize");
+        next_messages.push(Message::user("next"));
+        let request_body = fixture_provider().build_request_body(&CompletionRequest::new(
+            ModelId::new("openrouter/fixture").unwrap(),
+            next_messages,
+        ));
+
+        let follow_up = serde_json::to_string(&request_body).expect("follow-up must serialize");
+        assert!(
+            follow_up.contains("\"big_a\":18446744073709551616"),
+            "follow-up must preserve big_a exactly, got: {follow_up}",
+        );
+        assert!(
+            follow_up.contains("\"big_b\":18446744073709551617"),
+            "follow-up must preserve big_b exactly, got: {follow_up}",
+        );
+        let assistant = &request_body["messages"][1];
+        assert!(
+            assistant.get("content").is_none() && assistant.get("reasoning").is_none(),
+            "details-only follow-up must not add visible or plaintext content, got: {assistant}",
         );
     }
 

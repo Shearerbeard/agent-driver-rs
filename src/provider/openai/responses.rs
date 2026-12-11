@@ -273,6 +273,7 @@ fn build_input_items(request: &CompletionRequest) -> Vec<InputItem> {
                         | ContentBlock::SignedThinking { .. }
                         | ContentBlock::RedactedThinking { .. }
                         | ContentBlock::OpaqueReasoning { .. }
+                        | ContentBlock::OpenRouterReasoningDetails { .. }
                         | ContentBlock::ToolResult { .. } => {}
                     }
                 }
@@ -1243,6 +1244,9 @@ mod tests {
             ContentBlock::OpaqueReasoning { data } => format!("opaque_reasoning:{data:?}"),
             ContentBlock::EncryptedReasoning { id, encrypted } => {
                 format!("encrypted:{id}:{encrypted}")
+            }
+            ContentBlock::OpenRouterReasoningDetails { details } => {
+                format!("openrouter_reasoning_details:{details:?}")
             }
             ContentBlock::ToolUse { id, name, input } => {
                 format!("tool:{}:{}:{input}", id.as_str(), name.as_str())

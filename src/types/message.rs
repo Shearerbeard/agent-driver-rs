@@ -225,6 +225,11 @@ pub enum ContentBlock {
     /// (`store: false`); not human-readable content.
     EncryptedReasoning { id: String, encrypted: String },
 
+    /// Ordered OpenRouter `reasoning_details` array captured from a
+    /// response. Replays the provider's objects, including fields this
+    /// crate does not interpret; not human-readable content.
+    OpenRouterReasoningDetails { details: Vec<JsonValue> },
+
     /// Tool invocation request from model
     ToolUse {
         id: ToolCallId,
@@ -263,6 +268,7 @@ impl ContentBlock {
             | Self::RedactedThinking { .. }
             | Self::OpaqueReasoning { .. }
             | Self::EncryptedReasoning { .. }
+            | Self::OpenRouterReasoningDetails { .. }
             | Self::ToolUse { .. }
             | Self::ToolResult { .. } => None,
         }
@@ -279,6 +285,7 @@ impl ContentBlock {
             | Self::RedactedThinking { .. }
             | Self::OpaqueReasoning { .. }
             | Self::EncryptedReasoning { .. }
+            | Self::OpenRouterReasoningDetails { .. }
             | Self::ToolResult { .. } => None,
         }
     }

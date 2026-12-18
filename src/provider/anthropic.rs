@@ -933,6 +933,39 @@ mod tests {
             "a closed Anthropic stream must stay an error, got: {result:?}",
         );
     }
+
+    #[tokio::test]
+    async fn http_error_status_reports_the_response_body() {
+        use crate::provider::stream_adapter::test_support::serve_response;
+        use crate::types::CorrelationId;
+        use tokio_util::sync::CancellationToken;
+
+        let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long"}}"#;
+        let url = serve_response("400 Bad Request", "application/json", body.to_owned()).await;
+        let request = reqwest::Client::new()
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body("{}");
+        let event_source = EventSource::new(request).expect("fixture event source must build");
+        let stream = create_anthropic_stream(event_source, CancellationToken::new());
+        let error = StreamHandle::new(
+            Box::pin(stream),
+            CancellationToken::new(),
+            CorrelationId::generate(),
+        )
+        .collect()
+        .await
+        .unwrap_err();
+
+        let StreamError::ConnectionLost { message, .. } = &error else {
+            panic!("expected a connection error, got: {error:?}");
+        };
+        assert_eq!(
+            message,
+            &format!("Invalid status code: 400 Bad Request: {body}")
+        );
+        assert!(crate::error::is_context_window_message(message));
+    }
 }
 
 #[cfg(test)]

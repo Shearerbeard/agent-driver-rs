@@ -6,6 +6,9 @@ commit history.
 
 ## [Unreleased]
 
+- Fixed HTTP error responses from Anthropic and OpenRouter losing their body.
+  The error now includes the provider's message, not just the status.
+  The body is read up to a cap, and URLs in it are cut down to their host.
 - Added image input (ADR-0009). A user message can hold
   `ContentBlock::Image`, and a tool result can hold images through
   `ToolResultContent::Blocks`. An `ImageSource` is validated base64 data or

@@ -102,9 +102,304 @@ mod tests {
         }))
     }
 
+    // "png-bytes" in padded standard base64.
+    const IMAGE_B64: &str = "cG5nLWJ5dGVz";
+
+    fn image_source() -> agent_driver::ImageSource {
+        agent_driver::ImageSource::base64(agent_driver::ImageMediaType::Png, IMAGE_B64)
+            .expect("hardcoded valid image")
+    }
+
+    fn image_message() -> agent_driver::types::Message {
+        agent_driver::types::Message::new(
+            agent_driver::types::Role::User,
+            vec![
+                agent_driver::types::ContentBlock::text("look at this"),
+                agent_driver::types::ContentBlock::image(image_source()),
+            ],
+        )
+    }
+
+    /// A tool that returns a line of text followed by an image.
+    fn screenshot_tool() -> DynTool {
+        let definition = ToolDefinition::new(
+            ToolName::new("screenshot").expect("hardcoded valid tool name"),
+            "Takes a screenshot",
+            ToolSchema::empty(),
+        );
+        Arc::new(FnTool::new(definition, |_input, _ctx| {
+            async {
+                Ok(ToolResult::blocks(vec![
+                    agent_driver::ToolResultBlock::Text {
+                        text: "the page".to_owned(),
+                    },
+                    agent_driver::ToolResultBlock::Image {
+                        source: image_source(),
+                    },
+                ]))
+            }
+            .boxed()
+        }))
+    }
+
+    /// Observer that keeps the result string of every completed tool call.
+    struct ToolResultObserver {
+        results: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl AgentObserver for ToolResultObserver {
+        async fn on_event(&self, event: &AgentEvent) {
+            if let AgentEvent::ToolCallComplete { result, .. } = event {
+                self.results
+                    .lock()
+                    .expect("observer results mutex poisoned")
+                    .push(result.clone());
+            }
+        }
+    }
+
     // ---------------------------------------------------------------------------
     // Tests
     // ---------------------------------------------------------------------------
+
+    /// A loop started from an image message, with a tool that returns an
+    /// image: both images reach the provider and stay in history, and the
+    /// observer sees a description instead of the data.
+    #[tokio::test]
+    async fn run_message_carries_user_and_tool_images() {
+        let mock = MockProvider::new(vec![
+            mock_tool_call_response("call_1", "screenshot", "{}"),
+            mock_text_response("done"),
+        ]);
+        let mut capabilities = mock.capabilities();
+        capabilities.vision = agent_driver::VisionSupport::Supported;
+        capabilities.tool_result_images = true;
+        let mock = Arc::new(mock.with_capabilities(capabilities));
+
+        let session = SessionBuilder::new()
+            .provider(Arc::clone(&mock) as Arc<dyn agent_driver::provider::Provider>)
+            .model(model())
+            .tool(screenshot_tool())
+            .build()
+            .await
+            .expect("session should build");
+
+        let results = Arc::new(Mutex::new(Vec::new()));
+        let outcome = AgentLoop::new(&session)
+            .with_observer(ToolResultObserver {
+                results: Arc::clone(&results),
+            })
+            .run_message(image_message())
+            .await
+            .expect("loop should succeed");
+        assert_eq!(outcome.final_response.text(), "done");
+
+        let observed = results.lock().expect("results mutex poisoned").clone();
+        assert_eq!(observed, vec!["the page\n[image: image/png, 9 bytes]"]);
+
+        let history = session.messages().await;
+        assert_eq!(history[0], image_message());
+        let stored: Vec<_> = history
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|block| {
+                if let agent_driver::types::ContentBlock::ToolResult { content, .. } = block {
+                    Some(content)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(
+            stored[0].images().collect::<Vec<_>>(),
+            vec![&image_source()]
+        );
+
+        // The follow-up request carried the whole history, images included.
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].messages, vec![image_message()]);
+        assert_eq!(requests[1].messages, history[..3]);
+    }
+
+    /// A URL image from a tool stays whole in history, while the observer
+    /// event and `Debug` output show only its host.
+    #[tokio::test]
+    async fn tool_image_url_is_redacted_outside_history() {
+        let url = "https://user:pw@example.com/a.png?sig=SECRET";
+        let source = agent_driver::ImageSource::url(url).expect("valid url");
+        let returned = source.clone();
+        let definition = ToolDefinition::new(
+            ToolName::new("chart").expect("hardcoded valid tool name"),
+            "Draws a chart",
+            ToolSchema::empty(),
+        );
+        let tool: DynTool = Arc::new(FnTool::new(definition, move |_input, _ctx| {
+            let source = returned.clone();
+            async move {
+                Ok(ToolResult::blocks(vec![
+                    agent_driver::ToolResultBlock::Image { source },
+                ]))
+            }
+            .boxed()
+        }));
+
+        let mock = MockProvider::new(vec![
+            mock_tool_call_response("call_1", "chart", "{}"),
+            mock_text_response("done"),
+        ]);
+        let mut capabilities = mock.capabilities();
+        capabilities.vision = agent_driver::VisionSupport::Supported;
+        capabilities.tool_result_images = true;
+        capabilities.image_urls = true;
+        let session = SessionBuilder::new()
+            .with_provider(mock.with_capabilities(capabilities))
+            .model(model())
+            .tool(tool)
+            .build()
+            .await
+            .expect("session should build");
+
+        let results = Arc::new(Mutex::new(Vec::new()));
+        AgentLoop::new(&session)
+            .with_observer(ToolResultObserver {
+                results: Arc::clone(&results),
+            })
+            .run("draw it")
+            .await
+            .expect("loop should succeed");
+
+        let observed = results.lock().expect("results mutex poisoned").clone();
+        assert_eq!(observed, vec!["[image: image at example.com]"]);
+
+        let history = session.messages().await;
+        let debug = format!("{history:?}");
+        assert!(
+            !debug.contains("SECRET") && !debug.contains("pw@"),
+            "{debug}"
+        );
+        assert!(
+            history
+                .iter()
+                .flat_map(|m| &m.content)
+                .any(|block| matches!(
+                    block,
+                    agent_driver::types::ContentBlock::ToolResult { content, .. }
+                        if content.images().any(|image| image == &source)
+                )),
+            "history should keep the full image source"
+        );
+    }
+
+    /// Under the Error policy a tool image never reaches history: the tool
+    /// call is recorded as a failure and the session stays usable.
+    #[tokio::test]
+    async fn tool_image_under_error_policy_does_not_poison_the_session() {
+        let session = SessionBuilder::new()
+            .with_provider(MockProvider::new(vec![
+                mock_tool_call_response("call_1", "screenshot", "{}"),
+                mock_text_response("recovered"),
+            ]))
+            .model(model())
+            .completion_config(
+                agent_driver::CompletionConfig::default()
+                    .with_tool_image_policy(agent_driver::ToolImagePolicy::Error),
+            )
+            .tool(screenshot_tool())
+            .build()
+            .await
+            .expect("session should build");
+
+        let results = Arc::new(Mutex::new(Vec::new()));
+        let outcome = AgentLoop::new(&session)
+            .with_observer(ToolResultObserver {
+                results: Arc::clone(&results),
+            })
+            .run("go")
+            .await;
+
+        // The model is told the call failed and the loop carries on.
+        let outcome = outcome.expect("loop should continue after the tool error");
+        assert_eq!(outcome.final_response.text(), "recovered");
+
+        let observed = results.lock().expect("results mutex poisoned").clone();
+        assert_eq!(observed.len(), 1);
+        assert!(observed[0].contains("cannot take"), "{observed:?}");
+
+        let stored: Vec<_> = session
+            .messages()
+            .await
+            .iter()
+            .flat_map(|m| m.content.clone())
+            .filter_map(|block| {
+                if let agent_driver::types::ContentBlock::ToolResult {
+                    content, is_error, ..
+                } = block
+                {
+                    Some((content, is_error))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(stored.len(), 1);
+        assert!(stored[0].1, "the stored result must be flagged as an error");
+        assert!(
+            matches!(stored[0].0, agent_driver::types::ToolResultContent::Text(_)),
+            "no image may be stored under the Error policy: {:?}",
+            stored[0].0
+        );
+    }
+
+    /// A model without vision rejects the image message before it is stored.
+    #[tokio::test]
+    async fn run_message_rejects_an_image_the_model_cannot_take() {
+        let session = SessionBuilder::new()
+            .with_provider(MockProvider::new(vec![mock_text_response("unused")]))
+            .model(model())
+            .build()
+            .await
+            .expect("session should build");
+
+        let error = AgentLoop::new(&session)
+            .run_message(image_message())
+            .await
+            .expect_err("image should be rejected");
+        assert!(
+            matches!(
+                error.as_provider_error(),
+                Some(agent_driver::error::ProviderError::UnsupportedContent { .. })
+            ),
+            "{error:?}"
+        );
+        assert!(session.messages().await.is_empty());
+    }
+
+    /// The loop can only start from a user message.
+    #[tokio::test]
+    async fn run_message_rejects_a_non_user_message() {
+        let session = SessionBuilder::new()
+            .with_provider(MockProvider::new(vec![]))
+            .model(model())
+            .build()
+            .await
+            .expect("session should build");
+
+        let error = AgentLoop::new(&session)
+            .run_message(agent_driver::types::Message::assistant("not a user"))
+            .await
+            .expect_err("assistant message should be rejected");
+        assert!(
+            matches!(
+                error,
+                AgentLoopError::Session(agent_driver::error::SessionError::NotUserMessage { .. })
+            ),
+            "{error:?}"
+        );
+        assert!(session.messages().await.is_empty());
+    }
 
     /// Three consecutive tool call rounds followed by a text response.
     /// Verifies the loop counts iterations correctly and the final text is returned.

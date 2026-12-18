@@ -6,6 +6,54 @@ commit history.
 
 ## [Unreleased]
 
+- Changed the default Anthropic model to `claude-sonnet-5-5`. The previous
+  default, `claude-sonnet-4-5-20250929`, was retired on 2026-11-30 and every
+  request with it failed. Added the current models to
+  `WellKnownAnthropicModel` and to `list_models`; the retired ids still parse.
+- Fixed HTTP error responses from Anthropic and OpenRouter losing their body.
+  The error now includes the provider's message, not just the status.
+  The body is read up to a cap, and URLs in it are cut down to their host.
+- Fixed Anthropic reporting 0 input tokens in the final usage of a
+  streamed response, and a `null` usage count ending the stream as an error.
+- Fixed an Ollama request that the server fails mid-stream ending as an
+  empty successful reply. It is now a stream error.
+- Anthropic configuration now rejects a thinking token budget on a known
+  model that does not take one, and `max_context_tokens` follows the model.
+  `AnthropicProvider::new` now runs that validation.
+- Added image input (ADR-0009). A user message can hold
+  `ContentBlock::Image`, and a tool result can hold images through
+  `ToolResultContent::Blocks`. An `ImageSource` is validated base64 data or
+  an `http`/`https` URL; Bedrock and Ollama take base64 only. Anthropic,
+  Bedrock and OpenAI Responses send tool-result images inside the tool
+  result. OpenAI Chat, OpenRouter and Ollama have text-only tool messages, so
+  `CompletionConfig::tool_image_policy` decides: `Hoist` (default) attaches
+  the images in a synthetic user message after the tool results, `Marker`
+  replaces them with text, `Error` rejects the request. Requests are
+  validated before sending and fail with `ProviderError::UnsupportedContent`.
+  A custom OpenAI model must declare vision with `OPENAI_CUSTOM_VISION` or
+  `CustomModelCapabilities::with_vision` before it is sent a user image.
+  A turn can start from a full message with `Session::send_message`,
+  `Session::send_message_streaming` and `AgentLoop::run_message`. The message
+  must have the user role and is checked before it is stored, so a rejected
+  image leaves history unchanged. A tool returns images with
+  `ToolResult::blocks`, and MCP image content is kept in order; an MCP image
+  with an unsupported type or invalid base64 becomes a text note. Error tool
+  results stay text-only. A tool image the request would reject (any image
+  under `ToolImagePolicy::Error` on a provider that cannot take it, or a URL
+  image on Bedrock or Ollama unless it is only sent as a marker) is recorded
+  as a failed tool call and is not stored. A tool result with an image must
+  be in a tool message. The chat binary gains `/image <path or URL>` and
+  `--tool-image-policy`. Observers and `ToolFormat::serialize_result` get a
+  text summary with each image reduced to a description.
+  Breaking: `ProviderCapabilities.vision` is a `VisionSupport`,
+  `CompletionConfig` and `CustomModelCapabilities` each gain a field,
+  `Message::tool_result` takes `impl Into<ToolResultContent>`,
+  `ToolResult::Success.content` is a `ToolResultContent`, and
+  `ToolResult::content()` is replaced by `summary()` and `into_content()`.
+- Fixed `max_history` trimming splitting a tool turn. An assistant tool call
+  and its results are now dropped or kept together. A turn that straddles
+  the limit is dropped whole, so the history can hold fewer messages than the
+  limit, and it holds more while the newest tool turn alone is larger than it.
 - Added opt-in Chat assistant-history plaintext reasoning replay through
   `OpenAiConfig::chat_reasoning_replay` /
   `OPENAI_CHAT_REASONING_REPLAY`. `reasoning` targets OpenRouter;

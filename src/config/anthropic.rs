@@ -66,7 +66,7 @@ impl AnthropicConfig {
         })?)?;
 
         let model_str = std::env::var("ANTHROPIC_MODEL")
-            .unwrap_or_else(|_| "claude-sonnet-4-5-20250929".into());
+            .unwrap_or_else(|_| AnthropicModel::default().as_str().to_owned());
 
         let max_tokens = MaxTokens::new(env_parse_or_default::<u32>("ANTHROPIC_MAX_TOKENS")?)
             .unwrap_or_default();
@@ -100,6 +100,17 @@ impl AnthropicConfig {
         }
 
         if let Some(thinking) = &self.thinking {
+            // A custom model is the caller's claim; a known one is checked.
+            if matches!(self.model, AnthropicModel::WellKnown(_)) && !self.model.supports_thinking()
+            {
+                return Err(ConfigError::InvalidValue {
+                    field: "thinking".to_owned(),
+                    reason: format!(
+                        "{} does not accept a thinking token budget; unset ANTHROPIC_THINKING_BUDGET or choose a model that does",
+                        self.model.as_str()
+                    ),
+                });
+            }
             if thinking.budget_tokens() < ThinkingConfig::MIN_BUDGET {
                 return Err(ConfigError::InvalidValue {
                     field: "thinking.budget_tokens".to_owned(),
@@ -127,15 +138,32 @@ pub enum AnthropicModel {
 }
 
 /// Well-known Anthropic models
+///
+/// The first four are the current models. The dated ones below them have
+/// been retired on the Claude API, which answers them with a 404; they are
+/// kept so existing code and stored configuration still compile and load.
+/// Any other model id works through [`AnthropicModel::Custom`].
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[non_exhaustive]
 pub enum WellKnownAnthropicModel {
+    #[serde(rename = "claude-fable-5-2")]
+    ClaudeFable5_2,
+    #[serde(rename = "claude-opus-5-5")]
+    ClaudeOpus5_5,
+    #[serde(rename = "claude-sonnet-5-5")]
+    ClaudeSonnet5_5,
+    #[serde(rename = "claude-haiku-5-5")]
+    ClaudeHaiku5_5,
+    /// Retired on the Claude API.
     #[serde(rename = "claude-opus-4-20250514")]
     ClaudeOpus4_20250514,
+    /// Retired on the Claude API.
     #[serde(rename = "claude-sonnet-4-20250514")]
     ClaudeSonnet4_20250514,
+    /// Retired on the Claude API on 2026-11-30.
     #[serde(rename = "claude-sonnet-4-5-20250929")]
     ClaudeSonnet4_5_20250929,
+    /// Retired on the Claude API.
     #[serde(rename = "claude-3-5-haiku-20241022")]
     ClaudeHaiku3_5_20241022,
 }
@@ -145,6 +173,10 @@ impl AnthropicModel {
     pub fn as_str(&self) -> &str {
         match self {
             Self::WellKnown(m) => match m {
+                WellKnownAnthropicModel::ClaudeFable5_2 => "claude-fable-5-2",
+                WellKnownAnthropicModel::ClaudeOpus5_5 => "claude-opus-5-5",
+                WellKnownAnthropicModel::ClaudeSonnet5_5 => "claude-sonnet-5-5",
+                WellKnownAnthropicModel::ClaudeHaiku5_5 => "claude-haiku-5-5",
                 WellKnownAnthropicModel::ClaudeOpus4_20250514 => "claude-opus-4-20250514",
                 WellKnownAnthropicModel::ClaudeSonnet4_20250514 => "claude-sonnet-4-20250514",
                 WellKnownAnthropicModel::ClaudeSonnet4_5_20250929 => "claude-sonnet-4-5-20250929",
@@ -154,23 +186,48 @@ impl AnthropicModel {
         }
     }
 
-    /// Check if extended thinking is supported
+    /// Check if extended thinking with a token budget is supported.
+    ///
+    /// This is the `budget_tokens` form that [`ThinkingConfig`] sends. The
+    /// current models think adaptively and do not accept a budget, so this
+    /// is `false` for them.
     pub fn supports_thinking(&self) -> bool {
         match self {
-            Self::WellKnown(m) => matches!(
-                m,
+            Self::WellKnown(m) => match m {
                 WellKnownAnthropicModel::ClaudeOpus4_20250514
-                    | WellKnownAnthropicModel::ClaudeSonnet4_20250514
-                    | WellKnownAnthropicModel::ClaudeSonnet4_5_20250929
-            ),
+                | WellKnownAnthropicModel::ClaudeSonnet4_20250514
+                | WellKnownAnthropicModel::ClaudeSonnet4_5_20250929 => true,
+                WellKnownAnthropicModel::ClaudeFable5_2
+                | WellKnownAnthropicModel::ClaudeOpus5_5
+                | WellKnownAnthropicModel::ClaudeSonnet5_5
+                | WellKnownAnthropicModel::ClaudeHaiku5_5
+                | WellKnownAnthropicModel::ClaudeHaiku3_5_20241022 => false,
+            },
             Self::Custom(s) => s.contains("claude-opus-4") || s.contains("claude-sonnet-4"),
+        }
+    }
+
+    /// Context window in tokens, when the model is a known one.
+    pub fn context_window(&self) -> Option<u32> {
+        match self {
+            Self::WellKnown(m) => Some(match m {
+                WellKnownAnthropicModel::ClaudeFable5_2
+                | WellKnownAnthropicModel::ClaudeOpus5_5
+                | WellKnownAnthropicModel::ClaudeSonnet5_5
+                | WellKnownAnthropicModel::ClaudeHaiku5_5 => 1_000_000,
+                WellKnownAnthropicModel::ClaudeOpus4_20250514
+                | WellKnownAnthropicModel::ClaudeSonnet4_20250514
+                | WellKnownAnthropicModel::ClaudeSonnet4_5_20250929
+                | WellKnownAnthropicModel::ClaudeHaiku3_5_20241022 => 200_000,
+            }),
+            Self::Custom(_) => None,
         }
     }
 }
 
 impl Default for AnthropicModel {
     fn default() -> Self {
-        Self::WellKnown(WellKnownAnthropicModel::ClaudeSonnet4_5_20250929)
+        Self::WellKnown(WellKnownAnthropicModel::ClaudeSonnet5_5)
     }
 }
 
@@ -179,6 +236,10 @@ impl std::str::FromStr for AnthropicModel {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Ok(match s {
+            "claude-fable-5-2" => Self::WellKnown(WellKnownAnthropicModel::ClaudeFable5_2),
+            "claude-opus-5-5" => Self::WellKnown(WellKnownAnthropicModel::ClaudeOpus5_5),
+            "claude-sonnet-5-5" => Self::WellKnown(WellKnownAnthropicModel::ClaudeSonnet5_5),
+            "claude-haiku-5-5" => Self::WellKnown(WellKnownAnthropicModel::ClaudeHaiku5_5),
             "claude-opus-4-20250514" => {
                 Self::WellKnown(WellKnownAnthropicModel::ClaudeOpus4_20250514)
             }
@@ -218,6 +279,52 @@ mod tests {
             AnthropicModel::Custom("claude-3-opus".into()).as_str(),
             "claude-3-opus"
         );
+    }
+
+    #[test]
+    fn default_model_is_a_current_one() {
+        assert_eq!(AnthropicModel::default().as_str(), "claude-sonnet-5-5");
+    }
+
+    #[test]
+    fn current_models_round_trip_and_take_no_thinking_budget() {
+        for id in [
+            "claude-fable-5-2",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+        ] {
+            let parsed: AnthropicModel = id.parse().unwrap();
+            assert!(matches!(parsed, AnthropicModel::WellKnown(_)), "{id}");
+            assert_eq!(parsed.as_str(), id);
+            assert!(!parsed.supports_thinking(), "{id}");
+            assert_eq!(serde_json::to_value(&parsed).unwrap(), id);
+        }
+    }
+
+    #[test]
+    fn thinking_budget_is_rejected_on_a_known_model_that_takes_none() {
+        let config = |model: &str| AnthropicConfig {
+            api_key: ApiKey::new("offline-test-key").unwrap(),
+            model: model.parse().unwrap(),
+            max_tokens: MaxTokens::new(4096).unwrap(),
+            temperature: None,
+            thinking: Some(ThinkingConfig::new(1024).unwrap()),
+        };
+
+        let error = config("claude-sonnet-5-5").validate().unwrap_err();
+        assert!(error.to_string().contains("claude-sonnet-5-5"), "{error}");
+        config("claude-sonnet-4-5-20250929").validate().unwrap();
+        // A custom model is not second-guessed.
+        config("my-proxy-model").validate().unwrap();
+    }
+
+    #[test]
+    fn context_window_follows_the_model() {
+        let window = |id: &str| id.parse::<AnthropicModel>().unwrap().context_window();
+        assert_eq!(window("claude-sonnet-5-5"), Some(1_000_000));
+        assert_eq!(window("claude-sonnet-4-5-20250929"), Some(200_000));
+        assert_eq!(window("my-proxy-model"), None);
     }
 
     #[test]

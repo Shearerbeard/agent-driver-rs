@@ -21,8 +21,11 @@ use crate::streaming::{
     TokenUsage,
 };
 use crate::tool::ToolFormat;
-use crate::types::{ContentBlock, ModelId, ToolCallId, ToolName};
+use crate::types::{
+    ContentBlock, ImageSource, ModelId, ToolCallId, ToolName, ToolResultBlock, ToolResultContent,
+};
 
+use super::image_validation::{ToolImageHandling, tool_image_handling};
 use super::{
     CompletionRequest, ModelInfo, Provider, ProviderCapabilities, ProviderContext, ProviderInfo,
 };
@@ -43,6 +46,12 @@ pub struct AnthropicProvider {
 impl AnthropicProvider {
     /// Create a new Anthropic provider
     pub fn new(config: AnthropicConfig) -> Result<Self, ProviderError> {
+        config
+            .validate()
+            .map_err(|e| ProviderError::InvalidRequest {
+                provider: super::ProviderKind::Anthropic,
+                message: e.to_string(),
+            })?;
         let client = reqwest::Client::new();
 
         let info = ProviderInfo {
@@ -51,9 +60,12 @@ impl AnthropicProvider {
             capabilities: ProviderCapabilities {
                 streaming: true,
                 tools: true,
-                vision: true,
+                // Depends on the model, which is not tracked here.
+                vision: crate::provider::VisionSupport::Supported,
+                image_urls: true,
+                tool_result_images: true,
                 extended_thinking: config.thinking.is_some(),
-                max_context_tokens: Some(200_000),
+                max_context_tokens: config.model.context_window(),
             },
         };
 
@@ -125,10 +137,12 @@ impl AnthropicProvider {
         // Add messages. A message whose blocks all drop in serialization
         // (e.g. an OpenAI encrypted-reasoning-only assistant turn) is
         // omitted: the API rejects empty content arrays.
+        let tool_images =
+            tool_image_handling(&self.info.capabilities, request.config.tool_image_policy);
         let messages: Vec<JsonValue> = request
             .messages
             .iter()
-            .filter_map(|msg| self.serialize_message(msg))
+            .filter_map(|msg| self.serialize_message(msg, tool_images))
             .collect();
         body["messages"] = JsonValue::Array(messages);
 
@@ -145,7 +159,11 @@ impl AnthropicProvider {
 
     /// Serialize a message for the API. Returns `None` when every block
     /// is dropped and the message would serialize to empty content.
-    fn serialize_message(&self, msg: &crate::types::Message) -> Option<JsonValue> {
+    fn serialize_message(
+        &self,
+        msg: &crate::types::Message,
+        tool_images: ToolImageHandling,
+    ) -> Option<JsonValue> {
         let role = match msg.role {
             crate::types::Role::User => "user",
             crate::types::Role::Assistant => "assistant",
@@ -185,21 +203,17 @@ impl AnthropicProvider {
                 ContentBlock::EncryptedReasoning { .. } => None,
                 // Opaque Bedrock bytes have no Anthropic wire form.
                 ContentBlock::OpaqueReasoning { .. } => None,
+                ContentBlock::Image { source } => Some(image_block(source)),
                 ContentBlock::ToolResult {
                     tool_use_id,
                     content,
                     is_error,
-                } => {
-                    let content_str = match content {
-                        crate::types::ToolResultContent::Text(s) => s.clone(),
-                    };
-                    Some(serde_json::json!({
-                        "type": "tool_result",
-                        "tool_use_id": tool_use_id.as_str(),
-                        "content": content_str,
-                        "is_error": is_error
-                    }))
-                }
+                } => Some(serde_json::json!({
+                    "type": "tool_result",
+                    "tool_use_id": tool_use_id.as_str(),
+                    "content": tool_result_content(content, tool_images),
+                    "is_error": is_error
+                })),
             })
             .collect();
 
@@ -239,6 +253,47 @@ impl AnthropicProvider {
     }
 }
 
+/// An image as an Anthropic content block.
+fn image_block(source: &ImageSource) -> JsonValue {
+    let source = match source {
+        ImageSource::Base64 { media_type, data } => serde_json::json!({
+            "type": "base64",
+            "media_type": media_type.as_mime(),
+            "data": data.as_str()
+        }),
+        ImageSource::Url { url } => serde_json::json!({
+            "type": "url",
+            "url": url.as_str()
+        }),
+    };
+    serde_json::json!({ "type": "image", "source": source })
+}
+
+/// Tool result content: a plain string, or text and image blocks when the
+/// result holds images that are sent natively.
+fn tool_result_content(content: &ToolResultContent, tool_images: ToolImageHandling) -> JsonValue {
+    match content {
+        ToolResultContent::Blocks(blocks)
+            if tool_images == ToolImageHandling::Native && content.has_images() =>
+        {
+            blocks
+                .iter()
+                .filter_map(|block| match block {
+                    // The API rejects an empty or whitespace-only text block.
+                    ToolResultBlock::Text { text } if text.trim().is_empty() => None,
+                    ToolResultBlock::Text { text } => {
+                        Some(serde_json::json!({ "type": "text", "text": text }))
+                    }
+                    ToolResultBlock::Image { source } => Some(image_block(source)),
+                })
+                .collect()
+        }
+        ToolResultContent::Text(_) | ToolResultContent::Blocks(_) => {
+            JsonValue::String(content.summary().into_owned())
+        }
+    }
+}
+
 impl Provider for AnthropicProvider {
     fn info(&self) -> &ProviderInfo {
         &self.info
@@ -250,6 +305,11 @@ impl Provider for AnthropicProvider {
         ctx: ProviderContext,
     ) -> Pin<Box<dyn Future<Output = Result<StreamHandle, ProviderError>> + Send + '_>> {
         Box::pin(async move {
+            crate::provider::validate_image_content(
+                &self.info,
+                &request.messages,
+                request.config.tool_image_policy,
+            )?;
             let body = self.build_request_body(&request);
             let headers = self.build_headers()?;
 
@@ -286,23 +346,16 @@ impl Provider for AnthropicProvider {
         )]
         Box::pin(async move {
             // All model IDs below are hardcoded valid strings
+            let model = |id: &str, name: &str| ModelInfo {
+                id: ModelId::new(id).expect("hardcoded valid model ID"),
+                name: name.to_owned(),
+                context_window: Some(1_000_000),
+            };
             Ok(vec![
-                ModelInfo {
-                    id: ModelId::new("claude-opus-4-20250514").expect("hardcoded valid model ID"),
-                    name: "Claude Opus 4".to_owned(),
-                    context_window: Some(200_000),
-                },
-                ModelInfo {
-                    id: ModelId::new("claude-sonnet-4-20250514").expect("hardcoded valid model ID"),
-                    name: "Claude Sonnet 4".to_owned(),
-                    context_window: Some(200_000),
-                },
-                ModelInfo {
-                    id: ModelId::new("claude-3-5-haiku-20241022")
-                        .expect("hardcoded valid model ID"),
-                    name: "Claude 3.5 Haiku".to_owned(),
-                    context_window: Some(200_000),
-                },
+                model("claude-fable-5-2", "Claude Fable 5.2"),
+                model("claude-opus-5-5", "Claude Opus 5.5"),
+                model("claude-sonnet-5-5", "Claude Sonnet 5.5"),
+                model("claude-haiku-5-5", "Claude Haiku 5.5"),
             ])
         })
     }
@@ -337,6 +390,9 @@ struct StreamState {
     /// subsequent ContentBlockDelta events so that `input_json_delta`
     /// can reference the correct `ToolCallId` instead of using an empty string.
     tool_call_ids: std::collections::HashMap<usize, String>,
+    /// Input token count from `message_start`. `message_delta` usually
+    /// carries only the output count, so the final usage reuses this.
+    input_tokens: u32,
 }
 
 /// Parse an Anthropic SSE event
@@ -354,13 +410,16 @@ fn parse_anthropic_event(
 
     let events = match parsed {
         AnthropicStreamEvent::MessageStart { message } => {
+            if let Some(input_tokens) = message.usage.as_ref().and_then(|u| u.input_tokens) {
+                state.input_tokens = input_tokens;
+            }
             vec![StreamEvent::Started {
                 metadata: CompletionMetadata {
                     model: ModelId::new(message.model).ok(),
                     stop_reason: None,
                     usage: message.usage.map(|u| TokenUsage {
-                        input_tokens: u.input_tokens,
-                        output_tokens: u.output_tokens,
+                        input_tokens: u.input_tokens.unwrap_or_default(),
+                        output_tokens: u.output_tokens.unwrap_or_default(),
                     }),
                 },
             }]
@@ -486,8 +545,9 @@ fn parse_anthropic_event(
                     model: None,
                     stop_reason,
                     usage: usage.map(|u| TokenUsage {
-                        input_tokens: 0,
-                        output_tokens: u.output_tokens,
+                        // Absent, null or zero all mean "see message_start".
+                        input_tokens: u.input_tokens.unwrap_or(0).max(state.input_tokens),
+                        output_tokens: u.output_tokens.unwrap_or_default(),
                     }),
                 },
             }]
@@ -577,10 +637,11 @@ struct MessageDeltaData {
 
 #[derive(Debug, Deserialize)]
 struct UsageData {
+    /// Absent or `null` in `message_delta` unless the count changed.
     #[serde(default)]
-    input_tokens: u32,
+    input_tokens: Option<u32>,
     #[serde(default)]
-    output_tokens: u32,
+    output_tokens: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -593,6 +654,140 @@ struct ErrorData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture_provider() -> AnthropicProvider {
+        let config: AnthropicConfig = serde_json::from_value(serde_json::json!({
+            "api_key": "offline-fixture",
+            "model": "claude-sonnet-4",
+            "max_tokens": 100
+        }))
+        .unwrap();
+        AnthropicProvider::new(config).unwrap()
+    }
+
+    fn request_messages(messages: Vec<crate::types::Message>) -> JsonValue {
+        let request = CompletionRequest::new(ModelId::new("claude-sonnet-4").unwrap(), messages);
+        fixture_provider().build_request_body(&request)["messages"].take()
+    }
+
+    #[test]
+    fn image_capabilities() {
+        let capabilities = fixture_provider().info().capabilities.clone();
+        assert_eq!(
+            capabilities.vision,
+            crate::provider::VisionSupport::Supported
+        );
+        assert!(capabilities.image_urls);
+        assert!(capabilities.tool_result_images);
+    }
+
+    #[tokio::test]
+    async fn complete_stream_validates_image_content() {
+        crate::provider::image_validation::assert_provider_rejects_misplaced_image(
+            &fixture_provider(),
+        )
+        .await;
+    }
+
+    #[test]
+    fn user_images_are_sent_as_image_blocks() {
+        use crate::types::{ImageMediaType, Message, Role};
+
+        let inline = ImageSource::from_bytes(ImageMediaType::Jpeg, b"hello").unwrap();
+        let remote = ImageSource::url("https://example.com/a.png?sig=1").unwrap();
+        let messages = request_messages(vec![
+            Message::new(
+                Role::User,
+                vec![
+                    ContentBlock::text("what is this?"),
+                    ContentBlock::image(inline),
+                ],
+            ),
+            // An image-only message is still sent.
+            Message::new(Role::User, vec![ContentBlock::image(remote)]),
+        ]);
+
+        assert_eq!(
+            messages,
+            serde_json::json!([
+                {"role": "user", "content": [
+                    {"type": "text", "text": "what is this?"},
+                    {"type": "image", "source": {
+                        "type": "base64", "media_type": "image/jpeg", "data": "aGVsbG8="
+                    }}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "image", "source": {
+                        "type": "url", "url": "https://example.com/a.png?sig=1"
+                    }}
+                ]}
+            ])
+        );
+    }
+
+    #[test]
+    fn empty_text_next_to_a_tool_result_image_is_left_out() {
+        use crate::types::{ImageMediaType, Message};
+
+        let source = ImageSource::from_bytes(ImageMediaType::Png, b"hello").unwrap();
+        let messages = request_messages(vec![Message::tool_result(
+            ToolCallId::new("call_1"),
+            vec![
+                ToolResultBlock::Text {
+                    text: String::new(),
+                },
+                ToolResultBlock::Image { source },
+            ],
+            false,
+        )]);
+
+        let content = messages[0]["content"][0]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 1);
+        assert_eq!(content[0]["type"], "image");
+    }
+
+    #[test]
+    fn tool_result_images_are_sent_inside_the_tool_result() {
+        use crate::types::{ImageMediaType, Message};
+
+        let source = ImageSource::from_bytes(ImageMediaType::Png, b"hello").unwrap();
+        let messages = request_messages(vec![
+            Message::tool_result(
+                ToolCallId::new("call_1"),
+                vec![
+                    ToolResultBlock::Text {
+                        text: "screenshot".to_owned(),
+                    },
+                    ToolResultBlock::Image { source },
+                ],
+                false,
+            ),
+            // Blocks without an image stay a plain string.
+            Message::tool_result(
+                ToolCallId::new("call_2"),
+                vec![
+                    ToolResultBlock::Text {
+                        text: "a".to_owned(),
+                    },
+                    ToolResultBlock::Text {
+                        text: "b".to_owned(),
+                    },
+                ],
+                false,
+            ),
+        ]);
+
+        assert_eq!(
+            messages[0]["content"][0]["content"],
+            serde_json::json!([
+                {"type": "text", "text": "screenshot"},
+                {"type": "image", "source": {
+                    "type": "base64", "media_type": "image/png", "data": "aGVsbG8="
+                }}
+            ])
+        );
+        assert_eq!(messages[1]["content"][0]["content"], "a\nb");
+    }
 
     #[test]
     fn parse_message_start() {
@@ -717,6 +912,37 @@ mod tests {
     }
 
     #[test]
+    fn final_usage_keeps_the_input_tokens_from_message_start() {
+        let start = r#"{"type":"message_start","message":{"id":"msg_123","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":100,"output_tokens":1}}}"#;
+        let delta = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":42}}"#;
+        let mut state = StreamState::default();
+        parse_anthropic_event(start, &mut state).unwrap().unwrap();
+
+        let events = parse_anthropic_event(delta, &mut state).unwrap().unwrap();
+        let StreamEvent::Completed { metadata } = &events[0] else {
+            panic!("expected a completed event");
+        };
+        let usage = metadata.usage.unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (100, 42));
+    }
+
+    #[test]
+    fn null_usage_counts_in_message_delta_do_not_break_the_stream() {
+        let delta = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":null,"output_tokens":42}}"#;
+        let mut state = StreamState {
+            input_tokens: 100,
+            ..StreamState::default()
+        };
+
+        let events = parse_anthropic_event(delta, &mut state).unwrap().unwrap();
+        let StreamEvent::Completed { metadata } = &events[0] else {
+            panic!("expected a completed event");
+        };
+        let usage = metadata.usage.unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (100, 42));
+    }
+
+    #[test]
     fn parse_content_block_stop_cleans_tool_id() {
         let data = r#"{"type":"content_block_stop","index":1}"#;
         let mut state = StreamState::default();
@@ -767,6 +993,39 @@ mod tests {
             ),
             "a closed Anthropic stream must stay an error, got: {result:?}",
         );
+    }
+
+    #[tokio::test]
+    async fn http_error_status_reports_the_response_body() {
+        use crate::provider::stream_adapter::test_support::serve_response;
+        use crate::types::CorrelationId;
+        use tokio_util::sync::CancellationToken;
+
+        let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long"}}"#;
+        let url = serve_response("400 Bad Request", "application/json", body.to_owned()).await;
+        let request = reqwest::Client::new()
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body("{}");
+        let event_source = EventSource::new(request).expect("fixture event source must build");
+        let stream = create_anthropic_stream(event_source, CancellationToken::new());
+        let error = StreamHandle::new(
+            Box::pin(stream),
+            CancellationToken::new(),
+            CorrelationId::generate(),
+        )
+        .collect()
+        .await
+        .unwrap_err();
+
+        let StreamError::ConnectionLost { message, .. } = &error else {
+            panic!("expected a connection error, got: {error:?}");
+        };
+        assert_eq!(
+            message,
+            &format!("Invalid status code: 400 Bad Request: {body}")
+        );
+        assert!(crate::error::is_context_window_message(message));
     }
 }
 

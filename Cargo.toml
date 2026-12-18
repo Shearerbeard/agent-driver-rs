@@ -46,6 +46,7 @@ reqwest-eventsource = "0.6"
 thiserror = "2"
 
 # Utilities
+base64 = "0.22"
 uuid = { version = "1", features = ["v4", "serde"] }
 parking_lot = "0.12"
 tracing = "0.1"

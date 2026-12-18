@@ -13,7 +13,9 @@ use serde_json::Value as JsonValue;
 
 use crate::config::OpenRouterConfig;
 use crate::error::{AuthErrorKind, ProviderError, StreamError, StreamErrorKind};
+use crate::provider::image_validation::tool_image_handling;
 use crate::provider::ordered_runs::OrderedRuns;
+use crate::provider::tool_image_hoist::{CallIdLabels, tool_images_for_text_only_tools};
 use crate::streaming::{CompletionMetadata, StopReason, StreamEvent, StreamHandle, TokenUsage};
 use crate::tool::ToolFormat;
 use crate::types::{ContentBlock, ModelId, ToolName};
@@ -42,7 +44,12 @@ impl OpenRouterProvider {
             capabilities: ProviderCapabilities {
                 streaming: true,
                 tools: true,
-                vision: true,
+                // Depends on the routed model, which is not tracked here.
+                vision: crate::provider::VisionSupport::Supported,
+                image_urls: true,
+                // Some upstream models may accept images in tool messages,
+                // but that cannot be assumed.
+                tool_result_images: false,
                 extended_thinking: false,
                 max_context_tokens: None, // Varies by model
             },
@@ -130,8 +137,20 @@ impl OpenRouterProvider {
             }
         }
 
-        // Add conversation messages
-        for msg in &request.messages {
+        // Add conversation messages. Tool messages are text-only here, so
+        // tool-result images follow the request's policy.
+        let outbound = tool_images_for_text_only_tools(
+            &request.messages,
+            tool_image_handling(&self.info.capabilities, request.config.tool_image_policy),
+            CallIdLabels::Include,
+        );
+        for msg in outbound.iter() {
+            // Each tool result is its own message in the OpenAI format.
+            let tool_results = tool_result_messages(msg);
+            if !tool_results.is_empty() {
+                messages.extend(tool_results);
+                continue;
+            }
             if let Some(message) = self.serialize_message(msg) {
                 messages.push(message);
             }
@@ -149,40 +168,6 @@ impl OpenRouterProvider {
             crate::types::Role::Tool => "tool",
             crate::types::Role::System => "system",
         };
-
-        // Handle tool messages specially
-        if msg.role == crate::types::Role::Tool {
-            // Tool results in OpenAI format — each tool result must be its own message.
-            // The agent loop creates one ToolResult per message, so we take the first.
-            let tool_result_count = msg
-                .content
-                .iter()
-                .filter(|b| matches!(b, ContentBlock::ToolResult { .. }))
-                .count();
-            if tool_result_count > 1 {
-                tracing::warn!(
-                    count = tool_result_count,
-                    "Tool message contains multiple ToolResult blocks; only the first will be serialized for OpenAI format"
-                );
-            }
-            for block in &msg.content {
-                if let ContentBlock::ToolResult {
-                    tool_use_id,
-                    content,
-                    ..
-                } = block
-                {
-                    let content_str = match content {
-                        crate::types::ToolResultContent::Text(s) => s.clone(),
-                    };
-                    return Some(serde_json::json!({
-                        "role": "tool",
-                        "tool_call_id": tool_use_id.as_str(),
-                        "content": content_str
-                    }));
-                }
-            }
-        }
 
         // Handle assistant messages with tool calls
         if msg.role == crate::types::Role::Assistant {
@@ -207,7 +192,8 @@ impl OpenRouterProvider {
                     ContentBlock::EncryptedReasoning { .. }
                     | ContentBlock::RedactedThinking { .. }
                     | ContentBlock::OpaqueReasoning { .. }
-                    | ContentBlock::ToolResult { .. } => {}
+                    | ContentBlock::ToolResult { .. }
+                    | ContentBlock::Image { .. } => {}
                 }
             }
 
@@ -228,6 +214,36 @@ impl OpenRouterProvider {
             return Some(message);
         }
 
+        // A user message with images: text and image parts in block order.
+        if msg.role == crate::types::Role::User
+            && msg
+                .content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::Image { .. }))
+        {
+            let parts: Vec<JsonValue> = msg
+                .content
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::Text { text } => {
+                        Some(serde_json::json!({ "type": "text", "text": text }))
+                    }
+                    ContentBlock::Image { source } => Some(serde_json::json!({
+                        "type": "image_url",
+                        "image_url": { "url": source.to_url_string() }
+                    })),
+                    ContentBlock::Thinking { .. }
+                    | ContentBlock::SignedThinking { .. }
+                    | ContentBlock::RedactedThinking { .. }
+                    | ContentBlock::OpaqueReasoning { .. }
+                    | ContentBlock::EncryptedReasoning { .. }
+                    | ContentBlock::ToolUse { .. }
+                    | ContentBlock::ToolResult { .. } => None,
+                })
+                .collect();
+            return Some(serde_json::json!({ "role": role, "content": parts }));
+        }
+
         // Regular user/system messages
         let content: String = msg
             .content
@@ -240,7 +256,8 @@ impl OpenRouterProvider {
                 | ContentBlock::OpaqueReasoning { .. }
                 | ContentBlock::EncryptedReasoning { .. }
                 | ContentBlock::ToolUse { .. }
-                | ContentBlock::ToolResult { .. } => None,
+                | ContentBlock::ToolResult { .. }
+                | ContentBlock::Image { .. } => None,
             })
             .collect::<Vec<_>>()
             .join("");
@@ -280,6 +297,34 @@ impl OpenRouterProvider {
     }
 }
 
+/// One OpenAI-format tool message per tool result in a tool-role message.
+/// Images are rendered as text markers; the hoist has already moved any
+/// image that is sent.
+fn tool_result_messages(msg: &crate::types::Message) -> Vec<JsonValue> {
+    if msg.role != crate::types::Role::Tool {
+        return Vec::new();
+    }
+    msg.content
+        .iter()
+        .filter_map(|block| {
+            if let ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                ..
+            } = block
+            {
+                Some(serde_json::json!({
+                    "role": "tool",
+                    "tool_call_id": tool_use_id.as_str(),
+                    "content": content.summary()
+                }))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 impl Provider for OpenRouterProvider {
     fn info(&self) -> &ProviderInfo {
         &self.info
@@ -291,6 +336,11 @@ impl Provider for OpenRouterProvider {
         ctx: ProviderContext,
     ) -> Pin<Box<dyn Future<Output = Result<StreamHandle, ProviderError>> + Send + '_>> {
         Box::pin(async move {
+            crate::provider::validate_image_content(
+                &self.info,
+                &request.messages,
+                request.config.tool_image_policy,
+            )?;
             let body = self.build_request_body(&request);
             let headers = self.build_headers()?;
 
@@ -1106,6 +1156,181 @@ mod tests {
         );
     }
 
+    #[test]
+    fn image_capabilities() {
+        let capabilities = fixture_provider().info().capabilities.clone();
+        assert_eq!(
+            capabilities.vision,
+            crate::provider::VisionSupport::Supported
+        );
+        assert!(capabilities.image_urls);
+        assert!(!capabilities.tool_result_images);
+    }
+
+    #[tokio::test]
+    async fn complete_stream_validates_image_content() {
+        crate::provider::image_validation::assert_provider_rejects_misplaced_image(
+            &fixture_provider(),
+        )
+        .await;
+    }
+
+    #[test]
+    fn user_image_is_sent_as_image_url_part() {
+        use crate::types::{ImageMediaType, ImageSource, Message, Role};
+
+        let inline = ImageSource::from_bytes(ImageMediaType::Png, b"hello").unwrap();
+        let remote = ImageSource::url("https://example.com/a.png?sig=1").unwrap();
+        let request = CompletionRequest::new(
+            ModelId::new("test/model").unwrap(),
+            vec![
+                Message::new(
+                    Role::User,
+                    vec![
+                        ContentBlock::text("what is this?"),
+                        ContentBlock::image(inline),
+                    ],
+                ),
+                // An image-only message is still sent.
+                Message::new(Role::User, vec![ContentBlock::image(remote)]),
+            ],
+        );
+
+        let body = fixture_provider().build_request_body(&request);
+
+        assert_eq!(
+            body["messages"],
+            serde_json::json!([
+                {"role": "user", "content": [
+                    {"type": "text", "text": "what is this?"},
+                    {"type": "image_url",
+                     "image_url": {"url": "data:image/png;base64,aGVsbG8="}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "image_url",
+                     "image_url": {"url": "https://example.com/a.png?sig=1"}}
+                ]}
+            ])
+        );
+    }
+
+    #[test]
+    fn tool_result_image_follows_the_request_policy() {
+        use crate::provider::{CompletionConfig, ToolImagePolicy};
+        use crate::types::{
+            ImageMediaType, ImageSource, Message, Role, ToolCallId, ToolResultBlock,
+        };
+
+        let history = vec![
+            Message::new(
+                Role::Assistant,
+                vec![ContentBlock::ToolUse {
+                    id: ToolCallId::new("call_1"),
+                    name: ToolName::new("screenshot").unwrap(),
+                    input: serde_json::json!({}),
+                }],
+            ),
+            Message::tool_result(
+                ToolCallId::new("call_1"),
+                vec![
+                    ToolResultBlock::Text {
+                        text: "captured".to_owned(),
+                    },
+                    ToolResultBlock::Image {
+                        source: ImageSource::from_bytes(ImageMediaType::Png, b"hello").unwrap(),
+                    },
+                ],
+                false,
+            ),
+        ];
+        let model = ModelId::new("test/model").unwrap();
+
+        let hoisted = fixture_provider()
+            .build_request_body(&CompletionRequest::new(model.clone(), history.clone()));
+        let messages = hoisted["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(
+            messages[1]["content"],
+            "captured\n[image 1 attached in the next user message]"
+        );
+        assert_eq!(messages[2]["role"], "user");
+        assert_eq!(
+            messages[2]["content"][1]["text"],
+            "Image 1: output of tool `screenshot` (call `call_1`)"
+        );
+        assert_eq!(
+            messages[2]["content"][2]["image_url"]["url"],
+            "data:image/png;base64,aGVsbG8="
+        );
+
+        let marker = fixture_provider().build_request_body(
+            &CompletionRequest::new(model, history).with_config(
+                CompletionConfig::default().with_tool_image_policy(ToolImagePolicy::Marker),
+            ),
+        );
+        let messages = marker["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(
+            messages[1]["content"],
+            "captured\n[image: image/png, 5 bytes]"
+        );
+    }
+
+    #[test]
+    fn every_result_in_a_tool_message_gets_its_own_tool_message() {
+        use crate::types::{
+            ImageMediaType, ImageSource, Message, Role, ToolCallId, ToolResultBlock,
+        };
+
+        let image = || ToolResultBlock::Image {
+            source: ImageSource::from_bytes(ImageMediaType::Png, b"hello").unwrap(),
+        };
+        let call = |id: &str, name: &str| ContentBlock::ToolUse {
+            id: ToolCallId::new(id),
+            name: ToolName::new(name).unwrap(),
+            input: serde_json::json!({}),
+        };
+        let request = CompletionRequest::new(
+            ModelId::new("test/model").unwrap(),
+            vec![
+                Message::new(Role::Assistant, vec![call("a", "shot"), call("b", "plot")]),
+                Message::new(
+                    Role::Tool,
+                    vec![
+                        ContentBlock::ToolResult {
+                            tool_use_id: ToolCallId::new("a"),
+                            content: vec![image()].into(),
+                            is_error: false,
+                        },
+                        ContentBlock::ToolResult {
+                            tool_use_id: ToolCallId::new("b"),
+                            content: vec![
+                                ToolResultBlock::Text {
+                                    text: "chart".to_owned(),
+                                },
+                                image(),
+                            ]
+                            .into(),
+                            is_error: false,
+                        },
+                    ],
+                ),
+            ],
+        );
+
+        let body = fixture_provider().build_request_body(&request);
+        let messages = body["messages"].as_array().unwrap();
+
+        assert_eq!(messages.len(), 4, "{messages:?}");
+        assert_eq!(messages[1]["tool_call_id"], "a");
+        assert_eq!(messages[2]["tool_call_id"], "b");
+        assert_eq!(
+            messages[2]["content"],
+            "chart\n[image 2 attached in the next user message]"
+        );
+        assert_eq!(messages[3]["role"], "user");
+    }
+
     fn fixture_provider() -> OpenRouterProvider {
         OpenRouterProvider::new(OpenRouterConfig {
             api_key: ApiKey::new("offline-fixture").unwrap(),
@@ -1388,6 +1613,7 @@ mod tests {
             max_tokens: config.max_tokens,
             temperature: config.temperature,
             stop_sequences: vec![],
+            ..super::super::CompletionConfig::default()
         };
         let provider = OpenRouterProvider::new(config).unwrap();
         let tool = crate::tool::ToolDefinition::simple(

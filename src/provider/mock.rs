@@ -33,6 +33,7 @@ use super::{
 /// internal queue. Panics if the queue is exhausted (indicates a test bug).
 pub struct MockProvider {
     responses: Mutex<VecDeque<Vec<StreamEvent>>>,
+    requests: Mutex<Vec<CompletionRequest>>,
     info: ProviderInfo,
 }
 
@@ -43,18 +44,48 @@ impl MockProvider {
     pub fn new(responses: Vec<Vec<StreamEvent>>) -> Self {
         Self {
             responses: Mutex::new(VecDeque::from(responses)),
+            requests: Mutex::new(Vec::new()),
             info: ProviderInfo {
                 kind: ProviderKind::Anthropic,
                 name: "Mock",
                 capabilities: ProviderCapabilities {
                     streaming: true,
                     tools: true,
-                    vision: false,
+                    vision: crate::provider::VisionSupport::Unsupported,
+                    image_urls: false,
+                    tool_result_images: false,
                     extended_thinking: false,
                     max_context_tokens: Some(200_000),
                 },
             },
         }
+    }
+
+    /// Replace the reported capabilities, for example to accept images.
+    ///
+    /// By default the mock reports no vision support, so a user-message
+    /// image is rejected the way a text-only model rejects it.
+    #[must_use]
+    pub fn with_capabilities(mut self, capabilities: ProviderCapabilities) -> Self {
+        self.info.capabilities = capabilities;
+        self
+    }
+
+    /// The capabilities this mock reports.
+    #[must_use]
+    pub fn capabilities(&self) -> ProviderCapabilities {
+        self.info.capabilities.clone()
+    }
+
+    /// Every request accepted so far, oldest first.
+    ///
+    /// A request rejected by image validation is not recorded.
+    #[must_use]
+    pub fn requests(&self) -> Vec<CompletionRequest> {
+        self.requests
+            .lock()
+            .expect("MockProvider lock poisoned")
+            .clone()
     }
 }
 
@@ -65,9 +96,22 @@ impl Provider for MockProvider {
 
     fn complete_stream(
         &self,
-        _request: CompletionRequest,
+        request: CompletionRequest,
         ctx: ProviderContext,
     ) -> Pin<Box<dyn Future<Output = Result<StreamHandle, ProviderError>> + Send + '_>> {
+        // Checked before a queued response is taken, as a real provider
+        // rejects before any network call.
+        if let Err(error) = crate::provider::validate_image_content(
+            &self.info,
+            &request.messages,
+            request.config.tool_image_policy,
+        ) {
+            return Box::pin(async move { Err(error) });
+        }
+        self.requests
+            .lock()
+            .expect("MockProvider lock poisoned")
+            .push(request);
         let events = self
             .responses
             .lock()

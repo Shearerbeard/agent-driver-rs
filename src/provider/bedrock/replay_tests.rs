@@ -35,10 +35,7 @@ mod tests {
 
     use crate::config::{AwsRegion, BedrockConfig, BedrockModel};
     use crate::error::StreamError;
-    use crate::provider::{
-        CompletionRequest, Provider as _, ProviderCapabilities, ProviderContext, ProviderInfo,
-        ProviderKind,
-    };
+    use crate::provider::{CompletionRequest, Provider as _, ProviderContext};
     use crate::streaming::{CollectedResponse, StreamEvent, StreamHandle};
     use crate::types::{ContentBlock, CorrelationId, MaxTokens, Message, ModelId, Role};
 
@@ -230,6 +227,33 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn image_capabilities() {
+        let capabilities = provider(
+            bedrock_config(BedrockModel::ClaudeSonnet4_6, None),
+            "http://127.0.0.1:9",
+        )
+        .info()
+        .capabilities
+        .clone();
+        assert_eq!(
+            capabilities.vision,
+            crate::provider::VisionSupport::Supported
+        );
+        assert!(!capabilities.image_urls);
+        assert!(capabilities.tool_result_images);
+    }
+
+    #[tokio::test]
+    async fn complete_stream_validates_image_content() {
+        // Port 9 (discard) is never contacted: validation fails first.
+        let provider = provider(
+            bedrock_config(BedrockModel::ClaudeSonnet4_6, None),
+            "http://127.0.0.1:9",
+        );
+        crate::provider::image_validation::assert_provider_rejects_misplaced_image(&provider).await;
+    }
+
     fn bedrock_config(model: BedrockModel, thinking_budget: Option<u32>) -> BedrockConfig {
         // The tested target uses the same ID as its cross-region profile.
         let inference_profile = Some(model.model_id().to_owned());
@@ -263,17 +287,7 @@ mod tests {
                 .endpoint_url(endpoint)
                 .build(),
         );
-        let info = ProviderInfo {
-            kind: ProviderKind::Bedrock,
-            name: "AWS Bedrock",
-            capabilities: ProviderCapabilities {
-                streaming: true,
-                tools: true,
-                vision: true,
-                extended_thinking: config.thinking.is_some(),
-                max_context_tokens: Some(200_000),
-            },
-        };
+        let info = super::super::provider_info(&config);
         BedrockProvider {
             config,
             client,

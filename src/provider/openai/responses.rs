@@ -11,21 +11,25 @@ use std::pin::Pin;
 
 use async_openai::types::responses::{
     CreateResponseArgs, EasyInputContent, EasyInputMessage, FunctionCallOutput,
-    FunctionCallOutputItemParam, FunctionTool, FunctionToolCall, IncludeEnum, InputItem,
-    InputParam, Item, MessageType, OutputItem, OutputMessageContent, Reasoning,
-    ReasoningEffort as SdkReasoningEffort, ReasoningItem, ReasoningItemContent,
-    ReasoningSummary as SdkReasoningSummary, ResponseStreamEvent, ResponseUsage, Role, Status,
-    SummaryPart, Tool,
+    FunctionCallOutputItemParam, FunctionTool, FunctionToolCall, ImageDetail, IncludeEnum,
+    InputContent, InputImageContent, InputItem, InputParam, InputTextContent, Item, MessageType,
+    OutputItem, OutputMessageContent, Reasoning, ReasoningEffort as SdkReasoningEffort,
+    ReasoningItem, ReasoningItemContent, ReasoningSummary as SdkReasoningSummary,
+    ResponseStreamEvent, ResponseUsage, Role, Status, SummaryPart, Tool,
 };
 
 use crate::config::{ReasoningEffort, ReasoningSummary};
 use crate::error::{ProviderError, StreamError, StreamErrorKind, is_content_policy_message};
+use crate::provider::image_validation::{ToolImageHandling, tool_image_handling};
 use crate::provider::{CompletionRequest, ProviderContext};
 use crate::streaming::{
     CompletionMetadata, ContentBlockType, StopReason, StreamDelta, StreamEvent, StreamHandle,
     TokenUsage,
 };
-use crate::types::{ContentBlock, ModelId, Role as DriverRole, ToolCallId, ToolName};
+use crate::types::{
+    ContentBlock, ImageSource, ModelId, Role as DriverRole, ToolCallId, ToolName, ToolResultBlock,
+    ToolResultContent,
+};
 
 use super::{OpenAiProvider, map_request_error};
 
@@ -116,7 +120,7 @@ impl OpenAiProvider {
 
     /// Build the Responses API request body (separate so tests can
     /// pin the wire shape).
-    fn build_responses_request(
+    pub(super) fn build_responses_request(
         &self,
         request: &CompletionRequest,
     ) -> Result<async_openai::types::responses::CreateResponse, ProviderError> {
@@ -129,7 +133,10 @@ impl OpenAiProvider {
         let mut builder = CreateResponseArgs::default();
         builder
             .model(self.profile.model_id())
-            .input(InputParam::Items(build_input_items(request)))
+            .input(InputParam::Items(build_input_items(
+                request,
+                tool_image_handling(&self.info.capabilities, request.config.tool_image_policy),
+            )))
             .max_output_tokens(request.config.max_tokens.get())
             // Stateless by design: the Session owns history, so the
             // response must not be stored server-side.
@@ -201,7 +208,14 @@ fn system_text(request: &CompletionRequest) -> Option<String> {
 /// thinking summaries are not replayed; the reasoning items that carry
 /// them round-trip natively) plus one function-call item per
 /// tool use, and tool results replay as function-call outputs.
-fn build_input_items(request: &CompletionRequest) -> Vec<InputItem> {
+///
+/// A user message with images becomes a content list that keeps block order.
+/// Tool-result images are sent inside the function-call output when
+/// `tool_images` is native, and as text markers otherwise.
+fn build_input_items(
+    request: &CompletionRequest,
+    tool_images: ToolImageHandling,
+) -> Vec<InputItem> {
     let mut items = Vec::new();
 
     for msg in request
@@ -212,6 +226,13 @@ fn build_input_items(request: &CompletionRequest) -> Vec<InputItem> {
         match msg.role {
             DriverRole::System => unreachable!("filtered above"),
             DriverRole::User => {
+                if let Some(parts) = user_image_parts(&msg.content) {
+                    items.push(InputItem::EasyMessage(easy_message(
+                        Role::User,
+                        EasyInputContent::ContentList(parts),
+                    )));
+                    continue;
+                }
                 let text = msg
                     .content
                     .iter()
@@ -219,7 +240,10 @@ fn build_input_items(request: &CompletionRequest) -> Vec<InputItem> {
                     .collect::<Vec<_>>()
                     .join("\n");
                 if !text.is_empty() {
-                    items.push(InputItem::EasyMessage(easy_message(Role::User, text)));
+                    items.push(InputItem::EasyMessage(easy_message(
+                        Role::User,
+                        EasyInputContent::Text(text),
+                    )));
                 }
             }
             DriverRole::Assistant => {
@@ -233,7 +257,7 @@ fn build_input_items(request: &CompletionRequest) -> Vec<InputItem> {
                     if !text.is_empty() {
                         items.push(InputItem::EasyMessage(easy_message(
                             Role::Assistant,
-                            std::mem::take(text),
+                            EasyInputContent::Text(std::mem::take(text)),
                         )));
                     }
                 };
@@ -273,7 +297,8 @@ fn build_input_items(request: &CompletionRequest) -> Vec<InputItem> {
                         | ContentBlock::SignedThinking { .. }
                         | ContentBlock::RedactedThinking { .. }
                         | ContentBlock::OpaqueReasoning { .. }
-                        | ContentBlock::ToolResult { .. } => {}
+                        | ContentBlock::ToolResult { .. }
+                        | ContentBlock::Image { .. } => {}
                     }
                 }
                 flush_text(&mut items, &mut text);
@@ -286,13 +311,10 @@ fn build_input_items(request: &CompletionRequest) -> Vec<InputItem> {
                         ..
                     } = block
                     {
-                        let output = match content {
-                            crate::types::ToolResultContent::Text(s) => s.clone(),
-                        };
                         items.push(InputItem::Item(Item::FunctionCallOutput(
                             FunctionCallOutputItemParam {
                                 call_id: tool_use_id.as_str().to_owned(),
-                                output: FunctionCallOutput::Text(output),
+                                output: function_call_output(content, tool_images),
                                 id: None,
                                 status: None,
                             },
@@ -306,10 +328,76 @@ fn build_input_items(request: &CompletionRequest) -> Vec<InputItem> {
     items
 }
 
-fn easy_message(role: Role, text: String) -> EasyInputMessage {
+fn input_text(text: &str) -> InputContent {
+    InputContent::InputText(InputTextContent {
+        text: text.to_owned(),
+    })
+}
+
+fn input_image(source: &ImageSource) -> InputContent {
+    InputContent::InputImage(InputImageContent {
+        detail: ImageDetail::default(),
+        file_id: None,
+        image_url: Some(source.to_url_string()),
+    })
+}
+
+/// Content parts for a user message that holds at least one image, in block
+/// order. `None` when the message has no image and stays plain text.
+fn user_image_parts(content: &[ContentBlock]) -> Option<Vec<InputContent>> {
+    if !content
+        .iter()
+        .any(|block| matches!(block, ContentBlock::Image { .. }))
+    {
+        return None;
+    }
+    Some(
+        content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(input_text(text)),
+                ContentBlock::Image { source } => Some(input_image(source)),
+                ContentBlock::Thinking { .. }
+                | ContentBlock::SignedThinking { .. }
+                | ContentBlock::RedactedThinking { .. }
+                | ContentBlock::OpaqueReasoning { .. }
+                | ContentBlock::EncryptedReasoning { .. }
+                | ContentBlock::ToolUse { .. }
+                | ContentBlock::ToolResult { .. } => None,
+            })
+            .collect(),
+    )
+}
+
+fn function_call_output(
+    content: &ToolResultContent,
+    tool_images: ToolImageHandling,
+) -> FunctionCallOutput {
+    match content {
+        ToolResultContent::Blocks(blocks)
+            if tool_images == ToolImageHandling::Native && content.has_images() =>
+        {
+            FunctionCallOutput::Content(
+                blocks
+                    .iter()
+                    .filter_map(|block| match block {
+                        ToolResultBlock::Text { text } if text.trim().is_empty() => None,
+                        ToolResultBlock::Text { text } => Some(input_text(text)),
+                        ToolResultBlock::Image { source } => Some(input_image(source)),
+                    })
+                    .collect(),
+            )
+        }
+        ToolResultContent::Text(_) | ToolResultContent::Blocks(_) => {
+            FunctionCallOutput::Text(content.summary().into_owned())
+        }
+    }
+}
+
+fn easy_message(role: Role, content: EasyInputContent) -> EasyInputMessage {
     EasyInputMessage {
         role,
-        content: EasyInputContent::Text(text),
+        content,
         phase: None,
         r#type: MessageType::default(),
     }
@@ -1232,6 +1320,89 @@ mod tests {
         }
     }
 
+    fn image_request(messages: Vec<Message>) -> CompletionRequest {
+        CompletionRequest::new(ModelId::new("gpt-4o").unwrap(), messages)
+    }
+
+    fn png() -> ImageSource {
+        ImageSource::from_bytes(crate::types::ImageMediaType::Png, b"hello").unwrap()
+    }
+
+    #[test]
+    fn user_images_become_input_image_parts_in_block_order() {
+        let remote = ImageSource::url("https://example.com/a.png?sig=1").unwrap();
+        let request = image_request(vec![
+            Message::new(
+                DriverRole::User,
+                vec![
+                    ContentBlock::text("compare"),
+                    ContentBlock::image(png()),
+                    ContentBlock::text("with"),
+                    ContentBlock::image(remote),
+                ],
+            ),
+            // An image-only message is still sent.
+            Message::new(DriverRole::User, vec![ContentBlock::image(png())]),
+        ]);
+
+        let wire =
+            serde_json::to_value(build_input_items(&request, ToolImageHandling::Native)).unwrap();
+
+        assert_eq!(wire[0]["role"], "user");
+        assert_eq!(
+            wire[0]["content"],
+            serde_json::json!([
+                {"type": "input_text", "text": "compare"},
+                {"type": "input_image", "detail": "auto",
+                 "image_url": "data:image/png;base64,aGVsbG8="},
+                {"type": "input_text", "text": "with"},
+                {"type": "input_image", "detail": "auto",
+                 "image_url": "https://example.com/a.png?sig=1"}
+            ])
+        );
+        assert_eq!(
+            wire[1]["content"],
+            serde_json::json!([
+                {"type": "input_image", "detail": "auto",
+                 "image_url": "data:image/png;base64,aGVsbG8="}
+            ])
+        );
+    }
+
+    #[test]
+    fn tool_result_image_is_native_or_a_marker_by_handling() {
+        let request = image_request(vec![Message::tool_result(
+            ToolCallId::new("call_1"),
+            vec![
+                ToolResultBlock::Text {
+                    text: "screenshot".to_owned(),
+                },
+                ToolResultBlock::Image { source: png() },
+            ],
+            false,
+        )]);
+
+        let native =
+            serde_json::to_value(build_input_items(&request, ToolImageHandling::Native)).unwrap();
+        assert_eq!(native[0]["type"], "function_call_output");
+        assert_eq!(
+            native[0]["output"],
+            serde_json::json!([
+                {"type": "input_text", "text": "screenshot"},
+                {"type": "input_image", "detail": "auto",
+                 "image_url": "data:image/png;base64,aGVsbG8="}
+            ])
+        );
+
+        // A model without declared vision gets a marker in place of the image.
+        let marker =
+            serde_json::to_value(build_input_items(&request, ToolImageHandling::Marker)).unwrap();
+        assert_eq!(
+            marker[0]["output"],
+            "screenshot\n[image: image/png, 5 bytes]"
+        );
+    }
+
     fn block_signature(block: &ContentBlock) -> String {
         match block {
             ContentBlock::Text { text } => format!("text:{text:?}"),
@@ -1248,6 +1419,7 @@ mod tests {
                 format!("tool:{}:{}:{input}", id.as_str(), name.as_str())
             }
             ContentBlock::ToolResult { .. } => "tool_result".to_owned(),
+            ContentBlock::Image { source } => format!("image:{source}"),
         }
     }
 
@@ -2134,7 +2306,7 @@ mod tests {
             ],
         );
 
-        let items = build_input_items(&request);
+        let items = build_input_items(&request, ToolImageHandling::Native);
         assert_eq!(
             items.len(),
             4,
@@ -2170,7 +2342,7 @@ mod tests {
             )],
         );
 
-        let items = build_input_items(&request);
+        let items = build_input_items(&request, ToolImageHandling::Native);
         assert!(
             items.is_empty(),
             "a thinking-only assistant message replays nothing"
@@ -2279,7 +2451,8 @@ mod tests {
             )],
         );
 
-        let wire = serde_json::to_value(build_input_items(&request)).unwrap();
+        let wire =
+            serde_json::to_value(build_input_items(&request, ToolImageHandling::Native)).unwrap();
         let items = wire.as_array().expect("input items serialize to an array");
         assert_eq!(items.len(), 2, "reasoning item then assistant text: {wire}");
         assert_eq!(items[0]["type"], "reasoning");
@@ -3131,7 +3304,8 @@ mod tests {
             ],
         );
 
-        let wire = serde_json::to_value(build_input_items(&request)).unwrap();
+        let wire =
+            serde_json::to_value(build_input_items(&request, ToolImageHandling::Native)).unwrap();
         let items = wire.as_array().expect("input items serialize to an array");
         assert_eq!(
             items.len(),

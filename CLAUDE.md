@@ -177,6 +177,8 @@ Design decisions are documented in `docs/adr/`. Read these before making archite
 - **ADR-0005:** Prompt Caching Support Across Providers (Proposed)
 - **ADR-0006:** Multi-Agent Trace Composition with OpenInference (Proposed)
 - **ADR-0007:** Codex-Style Lint & Tooling Adoption (Accepted)
+- **ADR-0008:** Compose OpenAI-compatible Connection Profiles (Proposed)
+- **ADR-0009:** Image Input in User Messages and Tool Results (Proposed; implemented on `feat/image-input`, live tests pending)
 - See `docs/adr/README.md` for the full index and ADR format
 
 When proposing a significant architectural change (new subsystem, protocol integration, cross-cutting concern), write an ADR first. ADRs focus on _context and consequences_, not implementation details.

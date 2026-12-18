@@ -14,12 +14,81 @@ known gotchas.
 | Tool format | `input_schema` | `parameters` | `inputSchema` (Converse API) | `parameters` (OpenAI compat) | `parameters` (OpenAI compat) |
 | Tool serializer | `ToolFormat::Claude` | `ToolFormat::OpenAi` | `ToolFormat::Claude` | `ToolFormat::OpenAi` | `ToolFormat::OpenAi` |
 | Tool stop signal | `stop_reason: "tool_use"` | `finish_reason: "tool_calls"` | `stopReason: "tool_use"` | `finish_reason: "tool_calls"` | `done_reason: "stop"` |
-| Model naming | `claude-sonnet-4-20250514` | `gpt-4o` | Inference profile ARN | `provider/model` (must contain `/`) | `llama3.2:3b` |
+| Model naming | `claude-sonnet-5-5` | `gpt-4o` | Inference profile ARN | `provider/model` (must contain `/`) | `llama3.2:3b` |
 | Temperature | 0.0-1.0 | 0.0-2.0 (not on reasoning models) | 0.0-1.0 | Varies by model | 0.0-2.0 |
 | Parallel tool calls | Yes | Yes | Yes | Yes | Yes |
-| Extended thinking | Yes (`budget_tokens`) | o1/o3/GPT-5 reasoning (`reasoning_effort`) | Via Claude models | Depends on underlying model | No |
+| Extended thinking | Retired models only (`budget_tokens`) | o1/o3/GPT-5 reasoning (`reasoning_effort`) | Via Claude models | Depends on underlying model | No |
+| Image input | Base64, URL | Base64, URL | Base64 | Base64, URL | Base64 |
+| Tool-result images | In the tool result | Responses: in the tool result. Chat: by policy | In the tool result | By policy | By policy |
 | Feature flag | `anthropic` | `openai` | `bedrock` | `openrouter` | `ollama` |
 | Extra deps | None | `async-openai` | `aws-sdk-bedrockruntime`, `aws-config`, `aws-smithy-types` | None | `ollama-rs` |
+
+## Image Input
+
+A user message can carry images, and a tool or MCP server can return them.
+ADR-0009 has the full design. An image is an `ImageSource`: base64 data in
+PNG, JPEG, GIF or WebP, or an `http`/`https` URL. The library never fetches a
+URL, so Bedrock and Ollama, which have no URL form, reject URL images.
+
+```rust
+use agent_driver::{ContentBlock, ImageMediaType, ImageSource, Message, Role};
+
+let image = ImageSource::from_bytes(ImageMediaType::Png, &std::fs::read("chart.png")?)?;
+let message = Message::new(
+    Role::User,
+    vec![ContentBlock::text("What does this chart show?"), ContentBlock::image(image)],
+);
+let reply = session.send_message(message).await?;
+```
+
+`AgentLoop::run_message` and `Session::send_message_streaming` take the same
+message. A tool returns images with `ToolResult::blocks`.
+
+**Tool-result images can arrive with user authority.** OpenAI Chat,
+OpenRouter and Ollama have text-only tool messages. On those three,
+`CompletionConfig::tool_image_policy` decides what happens to an image a tool
+returns:
+
+| Policy | Effect | Use when |
+|---|---|---|
+| `Hoist` (default) | The image is attached in an extra user message placed after the tool results, labeled as tool output. | Tools are trusted. |
+| `Marker` | The image is replaced by a text description. The model never sees it. | Tools are untrusted and images are optional. |
+| `Error` | The image is refused. See below. | An unseen image should be loud. |
+
+Three details:
+
+- `Error` depends on who ran the tool. When a session or agent loop runs it,
+  the call is recorded as a failed tool call and the image is dropped, so the
+  session stays usable. A history you build yourself is rejected with
+  `ProviderError::UnsupportedContent` when it is sent.
+- `Error` also applies on any provider, including Anthropic, Bedrock and
+  OpenAI Responses, when the model's vision support is not declared.
+- `Hoist` acts as `Marker` for a model whose vision support is not declared,
+  because the model could not read the hoisted image.
+
+With `Hoist`, a model reads the image as part of a user turn. A screenshot of
+a web page can contain text that reads as instructions, and the label is not a
+security boundary. Choose `Marker` or `Error` for tools that return content
+you do not control.
+
+Which requests are rejected before sending, with
+`ProviderError::UnsupportedContent`:
+
+- An image in a user message for a model whose vision support is unsupported
+  or undeclared. Only a custom OpenAI model can be undeclared; set
+  `OPENAI_CUSTOM_VISION` or `CustomModelCapabilities::with_vision`.
+- A URL image on Bedrock or Ollama. A tool-result image that is only sent as
+  a marker is the exception.
+- An image block placed directly in an assistant, system or tool message.
+- A tool-result image in a caller-built history under the `Error` policy,
+  when the provider or model cannot take it.
+- A tool-result image that sits outside a tool-role
+  message.
+
+Anthropic, Bedrock, OpenRouter, Ollama and the built-in OpenAI models are
+assumed to take images. If the model is text-only, the provider may ignore the image or return its own error.
+Images stay in history and are resent every turn, so they count against the
+context window on each request.
 
 ## Per-Provider Configuration
 
@@ -27,21 +96,29 @@ known gotchas.
 
 ```bash
 ANTHROPIC_API_KEY=sk-ant-...
-ANTHROPIC_MODEL=claude-sonnet-4-20250514
+ANTHROPIC_MODEL=claude-sonnet-5-5
 ANTHROPIC_MAX_TOKENS=4096
 ANTHROPIC_TEMPERATURE=0.7          # optional, 0.0-1.0
 ANTHROPIC_THINKING_BUDGET=4096     # optional, minimum 1024, must be < max_tokens
 ```
 
 **Model variants:**
-- `claude-opus-4-20250514`
-- `claude-sonnet-4-20250514` (default)
-- `claude-3-5-haiku-20241022`
+- `claude-fable-5-2`
+- `claude-opus-5-5`
+- `claude-sonnet-5-5` (default)
+- `claude-haiku-5-5`
 - Any custom string
 
+The older dated ids (`claude-opus-4-20250514`, `claude-sonnet-4-20250514`,
+`claude-sonnet-4-5-20250929`, `claude-3-5-haiku-20241022`) are still accepted
+by the config but have been retired on the Claude API, which answers them with
+a 404.
+
 **Extended thinking:** Set `ANTHROPIC_THINKING_BUDGET` to enable. Must be at
-least 1024 tokens and strictly less than `ANTHROPIC_MAX_TOKENS`. Supported on
-Claude Opus 4 and Claude Sonnet 4 models.
+least 1024 tokens and strictly less than `ANTHROPIC_MAX_TOKENS`. This sends a
+token budget, which only the retired Claude 4 models accepted. The current
+models think adaptively and reject a budget, so leave it unset for them;
+adaptive thinking is tracked in ADR-0002.
 
 **Gotchas:** None specific.
 
@@ -63,6 +140,8 @@ OPENAI_CHAT_REASONING_REPLAY=none  # optional outbound history: none | reasoning
 # OPENAI_CUSTOM_TEMPERATURE=true
 # OPENAI_CUSTOM_REASONING=false
 # OPENAI_CUSTOM_STREAMING=true
+# Optional for custom models; image input is rejected until it is declared:
+# OPENAI_CUSTOM_VISION=true
 ```
 
 **Model variants:**
@@ -102,6 +181,9 @@ OPENAI_CHAT_REASONING_REPLAY=none  # optional outbound history: none | reasoning
   `OPENAI_CUSTOM_TEMPERATURE`, `OPENAI_CUSTOM_REASONING`, and
   `OPENAI_CUSTOM_STREAMING` (each `true` or `false`) for any model that is
   not a well-known ID; capability is never inferred from the model name.
+  `OPENAI_CUSTOM_VISION` (or `CustomModelCapabilities::with_vision`) is
+  optional. Until it is set, a custom model's vision support is undeclared
+  and a user-message image is rejected before the request is sent.
   The model configured on the provider must match the session's request model.
   Custom Chat endpoints cannot request reasoning effort until their request
   dialect is supported. A compatible base URL must include its API prefix,

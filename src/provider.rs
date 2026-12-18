@@ -2,10 +2,13 @@
 //!
 //! This module defines the core `Provider` trait that all LLM providers implement.
 
+pub(crate) mod image_validation;
 pub(crate) mod ordered_runs;
 mod retry;
 pub(crate) mod stream_adapter;
+pub(crate) mod tool_image_hoist;
 
+pub use image_validation::validate_image_content;
 pub use retry::{RetryConfig, with_retry};
 
 use std::future::Future;
@@ -13,6 +16,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -91,6 +95,54 @@ pub struct CompletionConfig {
     pub temperature: Option<Temperature>,
     /// Stop sequences
     pub stop_sequences: Vec<String>,
+    /// What to do with images in tool results on providers whose tool
+    /// messages are text-only
+    pub tool_image_policy: ToolImagePolicy,
+}
+
+/// How a tool-result image is sent on a wire format whose tool messages are
+/// text-only (OpenAI Chat Completions, OpenRouter, Ollama).
+///
+/// Providers that accept images inside tool results ignore the policy, with
+/// one exception: [`Error`](Self::Error) also rejects a tool-result image
+/// bound for a model without declared vision support, on any provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum ToolImagePolicy {
+    /// Send the tool result as text and attach its images in a synthetic
+    /// user message placed after the tool results.
+    ///
+    /// The model sees the image, but it arrives with user-role authority. A
+    /// screenshot can contain text that reads as instructions. Prefer
+    /// [`Marker`](Self::Marker) or [`Error`](Self::Error) for untrusted tools.
+    #[default]
+    Hoist,
+    /// Replace each image with a text marker. The model never sees it.
+    Marker,
+    /// Reject the request with
+    /// [`ProviderError::UnsupportedContent`].
+    ///
+    /// That applies to a history the caller built. When a session or agent
+    /// loop runs the tool itself, an image the request would reject is never
+    /// stored: the tool call is recorded as a failed call whose text says an
+    /// image was dropped, so the session stays usable. The same happens to a
+    /// URL image on a provider that takes no URLs, unless the image would
+    /// only be sent as a marker.
+    Error,
+}
+
+/// Whether a model accepts image input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VisionSupport {
+    /// The model accepts images.
+    Supported,
+    /// The model is known not to accept images.
+    Unsupported,
+    /// Nothing is known. Text requests are unaffected; a user-message image
+    /// is rejected until support is declared.
+    #[default]
+    Undeclared,
 }
 
 impl CompletionConfig {
@@ -100,7 +152,15 @@ impl CompletionConfig {
             max_tokens,
             temperature: None,
             stop_sequences: Vec::new(),
+            tool_image_policy: ToolImagePolicy::default(),
         }
+    }
+
+    /// Set the policy for tool-result images on text-only wire formats
+    #[must_use]
+    pub fn with_tool_image_policy(mut self, policy: ToolImagePolicy) -> Self {
+        self.tool_image_policy = policy;
+        self
     }
 
     /// Set the temperature
@@ -172,8 +232,14 @@ pub struct ProviderCapabilities {
     pub streaming: bool,
     /// Supports tool/function calling
     pub tools: bool,
-    /// Supports vision/images
-    pub vision: bool,
+    /// Whether the configured model accepts image input
+    pub vision: VisionSupport,
+    /// Accepts an image given as a URL. When `false`, only inline images can
+    /// be sent; the library never fetches a URL itself.
+    pub image_urls: bool,
+    /// Accepts images inside tool results. When `false`, the request's
+    /// [`ToolImagePolicy`] decides what happens to them.
+    pub tool_result_images: bool,
     /// Supports extended thinking
     pub extended_thinking: bool,
     /// Maximum context tokens (if known)

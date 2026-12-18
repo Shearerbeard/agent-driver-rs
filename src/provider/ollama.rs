@@ -22,6 +22,7 @@ use std::pin::Pin;
 use ollama_rs::Ollama;
 use ollama_rs::generation::chat::request::ChatMessageRequest;
 use ollama_rs::generation::chat::{ChatMessage, ChatMessageResponseStream, MessageRole};
+use ollama_rs::generation::images::Image;
 use ollama_rs::generation::tools::{
     ToolCall, ToolCallFunction, ToolFunctionInfo, ToolInfo, ToolType,
 };
@@ -34,8 +35,10 @@ use crate::streaming::{
     TokenUsage,
 };
 use crate::tool::ToolDefinition;
-use crate::types::{ContentBlock, Message, ModelId, Role, ToolCallId, ToolName};
+use crate::types::{ContentBlock, ImageSource, Message, ModelId, Role, ToolCallId, ToolName};
 
+use super::image_validation::tool_image_handling;
+use super::tool_image_hoist::{CallIdLabels, tool_images_for_text_only_tools};
 use super::{
     CompletionRequest, ModelInfo, Provider, ProviderCapabilities, ProviderContext, ProviderInfo,
 };
@@ -65,7 +68,11 @@ impl OllamaProvider {
             capabilities: ProviderCapabilities {
                 streaming: true,
                 tools: true,
-                vision: false,
+                // Depends on the model, which is not tracked here. Ollama
+                // takes inline image data only, and only on the message.
+                vision: crate::provider::VisionSupport::Supported,
+                image_urls: false,
+                tool_result_images: false,
                 extended_thinking: config.think.unwrap_or(false),
                 max_context_tokens: Some(config.num_ctx.get()),
             },
@@ -83,17 +90,34 @@ impl OllamaProvider {
         self.config.num_ctx.get()
     }
 
+    /// The request's conversation as Ollama messages. Tool messages are
+    /// text-only here, so tool-result images follow the request's policy.
+    /// Labels leave out call ids, which Ollama restarts on every response.
+    fn conversation_messages(&self, request: &CompletionRequest) -> Vec<ChatMessage> {
+        let outbound = tool_images_for_text_only_tools(
+            &request.messages,
+            tool_image_handling(&self.info.capabilities, request.config.tool_image_policy),
+            CallIdLabels::Omit,
+        );
+        self.convert_messages(&outbound)
+    }
+
     /// Convert our messages to Ollama format, preserving tool call round-trips
     fn convert_messages(&self, messages: &[Message]) -> Vec<ChatMessage> {
         messages
             .iter()
             .filter_map(|msg| match msg.role {
                 Role::User => {
-                    let text = extract_text(&msg.content);
-                    if text.is_empty() {
+                    let (text, images) = user_text_and_images(&msg.content);
+                    if text.is_empty() && images.is_empty() {
                         None
                     } else {
-                        Some(ChatMessage::new(MessageRole::User, text))
+                        let message = ChatMessage::new(MessageRole::User, text);
+                        Some(if images.is_empty() {
+                            message
+                        } else {
+                            message.with_images(images)
+                        })
                     }
                 }
                 Role::Assistant => {
@@ -170,10 +194,47 @@ fn extract_text(content: &[ContentBlock]) -> String {
             | ContentBlock::OpaqueReasoning { .. }
             | ContentBlock::EncryptedReasoning { .. }
             | ContentBlock::ToolUse { .. }
-            | ContentBlock::ToolResult { .. } => {}
+            | ContentBlock::ToolResult { .. }
+            | ContentBlock::Image { .. } => {}
         }
     }
     result
+}
+
+/// Text and images of a user message. Ollama attaches images to the message
+/// as a whole, so they follow the text in block order.
+///
+/// Ollama takes inline data only. A URL image is rejected by request
+/// validation; if a caller skips that, the image becomes a text marker so
+/// it is never dropped without a trace.
+fn user_text_and_images(content: &[ContentBlock]) -> (String, Vec<Image>) {
+    let mut text = extract_text(content);
+    let mut images = Vec::new();
+    for block in content {
+        match block {
+            ContentBlock::Image {
+                source: ImageSource::Base64 { data, .. },
+            } => images.push(Image::from_base64(data.as_str())),
+            ContentBlock::Image {
+                source: source @ ImageSource::Url { .. },
+            } => {
+                let marker = format!("[image not sent: {source}]");
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&marker);
+            }
+            ContentBlock::Text { .. }
+            | ContentBlock::Thinking { .. }
+            | ContentBlock::SignedThinking { .. }
+            | ContentBlock::RedactedThinking { .. }
+            | ContentBlock::OpaqueReasoning { .. }
+            | ContentBlock::EncryptedReasoning { .. }
+            | ContentBlock::ToolUse { .. }
+            | ContentBlock::ToolResult { .. } => {}
+        }
+    }
+    (text, images)
 }
 
 /// Extract text from ToolResult content blocks
@@ -181,14 +242,10 @@ fn extract_tool_result_text(content: &[ContentBlock]) -> String {
     let mut result = String::new();
     for block in content {
         if let ContentBlock::ToolResult { content, .. } = block {
-            match content {
-                crate::types::ToolResultContent::Text(s) => {
-                    if !result.is_empty() {
-                        result.push('\n');
-                    }
-                    result.push_str(s);
-                }
+            if !result.is_empty() {
+                result.push('\n');
             }
+            result.push_str(&content.summary());
         }
     }
     result
@@ -229,6 +286,12 @@ impl Provider for OllamaProvider {
         ctx: ProviderContext,
     ) -> Pin<Box<dyn Future<Output = Result<StreamHandle, ProviderError>> + Send + '_>> {
         Box::pin(async move {
+            crate::provider::validate_image_content(
+                &self.info,
+                &request.messages,
+                request.config.tool_image_policy,
+            )?;
+
             let model = self.config.model.as_str().to_owned();
 
             // Convert messages
@@ -245,7 +308,7 @@ impl Provider for OllamaProvider {
             }
 
             // Add conversation messages
-            messages.extend(self.convert_messages(&request.messages));
+            messages.extend(self.conversation_messages(&request));
 
             // Build model options with num_ctx (critical for Ollama!)
             let mut options = ModelOptions::default().num_ctx(self.config.num_ctx.get() as u64);
@@ -302,24 +365,15 @@ impl Provider for OllamaProvider {
                 StreamState::new(model.clone()),
                 |item, state| match item {
                     Ok(response) => parse_ollama_response(response, state),
-                    Err(()) => vec![Err(StreamError::ConnectionLost {
-                        kind: StreamErrorKind::TransportError,
-                        message: "Stream error".to_owned(),
-                    })],
-                },
-                |state| {
-                    if !state.completed {
-                        Some(Ok(StreamEvent::Completed {
-                            metadata: CompletionMetadata {
-                                model: state.model.clone(),
-                                stop_reason: state.stop_reason,
-                                usage: state.usage,
-                            },
-                        }))
-                    } else {
-                        None
+                    Err(()) => {
+                        state.failed = true;
+                        vec![Err(StreamError::ConnectionLost {
+                            kind: StreamErrorKind::TransportError,
+                            message: "Stream error".to_owned(),
+                        })]
                     }
                 },
+                stream_end_event,
             );
 
             Ok(StreamHandle::new(
@@ -383,11 +437,30 @@ impl Provider for OllamaProvider {
     }
 }
 
+/// The event for a stream that closed. Ollama ends every reply with a `done`
+/// response, so a close without one means the server failed the request.
+/// `ollama-rs` drops the server's error line, so the cause is only in the
+/// Ollama server log.
+fn stream_end_event(state: &StreamState) -> Option<Result<StreamEvent, StreamError>> {
+    // A transport failure has already been reported.
+    if state.completed || state.failed {
+        return None;
+    }
+    Some(Err(StreamError::ConnectionLost {
+        kind: StreamErrorKind::ProviderError,
+        message: "Ollama closed the response before finishing it, which means the server \
+                  failed the request; the Ollama server log has the reason"
+            .to_owned(),
+    }))
+}
+
 /// State for tracking stream parsing
 struct StreamState {
     model: Option<ModelId>,
     started: bool,
     completed: bool,
+    /// A transport error was emitted for this stream.
+    failed: bool,
     usage: Option<TokenUsage>,
     /// Current content block index (incremented per block)
     block_index: usize,
@@ -407,6 +480,7 @@ impl StreamState {
             model: ModelId::new(model).ok(),
             started: false,
             completed: false,
+            failed: false,
             usage: None,
             block_index: 0,
             text_block_open: false,
@@ -677,6 +751,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_stream_that_closes_without_a_done_response_is_an_error() {
+        let mut state = StreamState::new("test-model".to_owned());
+        let Some(Err(StreamError::ConnectionLost { kind, message })) = stream_end_event(&state)
+        else {
+            panic!("expected a stream error");
+        };
+        assert_eq!(kind, StreamErrorKind::ProviderError);
+        assert!(message.contains("server log"), "{message}");
+
+        state.failed = true;
+        assert!(stream_end_event(&state).is_none());
+
+        let mut state = StreamState::new("test-model".to_owned());
+        state.completed = true;
+        assert!(stream_end_event(&state).is_none());
+    }
+
     // --- Tool calling tests ---
 
     #[test]
@@ -928,6 +1020,94 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(config_no_think.think, None);
+    }
+
+    #[test]
+    fn image_capabilities() {
+        let capabilities = make_test_provider().info().capabilities.clone();
+        assert_eq!(
+            capabilities.vision,
+            crate::provider::VisionSupport::Supported
+        );
+        assert!(!capabilities.image_urls);
+        assert!(!capabilities.tool_result_images);
+    }
+
+    #[tokio::test]
+    async fn complete_stream_validates_image_content() {
+        crate::provider::image_validation::assert_provider_rejects_misplaced_image(
+            &make_test_provider(),
+        )
+        .await;
+    }
+
+    #[test]
+    fn user_images_attach_to_the_message() {
+        use crate::types::ImageMediaType;
+
+        let provider = make_test_provider();
+        let source = ImageSource::from_bytes(ImageMediaType::Png, b"hello").unwrap();
+        let converted = provider.convert_messages(&[
+            Message::new(
+                Role::User,
+                vec![
+                    ContentBlock::text("what is this?"),
+                    ContentBlock::image(source.clone()),
+                ],
+            ),
+            // An image-only message is still sent.
+            Message::new(Role::User, vec![ContentBlock::image(source)]),
+        ]);
+
+        let wire = serde_json::to_value(&converted).unwrap();
+        assert_eq!(wire[0]["content"], "what is this?");
+        assert_eq!(wire[0]["images"], json!(["aGVsbG8="]));
+        assert_eq!(wire[1]["role"], "user");
+        assert_eq!(wire[1]["images"], json!(["aGVsbG8="]));
+    }
+
+    #[test]
+    fn tool_result_image_is_hoisted_without_call_ids() {
+        use crate::types::{ImageMediaType, ToolResultBlock};
+
+        let provider = make_test_provider();
+        let request = CompletionRequest::new(
+            ModelId::new("llama3.2").unwrap(),
+            vec![
+                Message::new(
+                    Role::Assistant,
+                    vec![ContentBlock::ToolUse {
+                        id: ToolCallId::new("call_0"),
+                        name: ToolName::new("screenshot").unwrap(),
+                        input: json!({}),
+                    }],
+                ),
+                Message::tool_result(
+                    ToolCallId::new("call_0"),
+                    vec![ToolResultBlock::Image {
+                        source: ImageSource::from_bytes(ImageMediaType::Png, b"hello").unwrap(),
+                    }],
+                    false,
+                ),
+            ],
+        );
+
+        let wire = serde_json::to_value(provider.conversation_messages(&request)).unwrap();
+
+        assert_eq!(wire.as_array().unwrap().len(), 3);
+        assert_eq!(wire[1]["role"], "tool");
+        assert_eq!(
+            wire[1]["content"],
+            "[image 1 attached in the next user message]"
+        );
+        assert_eq!(wire[2]["role"], "user");
+        let text = wire[2]["content"].as_str().unwrap();
+        assert!(
+            text.ends_with("Image 1: output of tool `screenshot`"),
+            "{text}"
+        );
+        assert!(!text.contains("call_0"), "{text}");
+        assert_eq!(wire[2]["images"], json!(["aGVsbG8="]));
     }
 
     // --- Helper ---

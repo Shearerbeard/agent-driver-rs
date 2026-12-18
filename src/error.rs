@@ -11,7 +11,8 @@
 //!   - [`SessionError`] -- session-level operation errors
 //!   - [`AgentLoopError`] -- agent loop orchestration errors
 //!
-//! Newtype validation errors ([`ModelIdError`], [`ToolNameError`], [`TemperatureError`])
+//! Newtype validation errors ([`ModelIdError`], [`ToolNameError`], [`TemperatureError`],
+//! [`ImageSourceError`])
 //! are separate because they occur at construction time, not during operations.
 //!
 //! ## When to use which error
@@ -32,7 +33,7 @@ use std::time::Duration;
 use thiserror::Error;
 
 use crate::provider::ProviderKind;
-use crate::types::ToolName;
+use crate::types::{Role, ToolName};
 
 /// Why authentication failed — enables programmatic retry/reporting decisions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,6 +180,14 @@ pub enum ProviderError {
         provider: ProviderKind,
         message: String,
     },
+    /// The request holds content this provider or model cannot be sent, such
+    /// as an image for a model without declared vision support. Raised by the
+    /// library before any network call.
+    #[error("[{provider}] unsupported content: {message}")]
+    UnsupportedContent {
+        provider: ProviderKind,
+        message: String,
+    },
 }
 
 impl ProviderError {
@@ -199,14 +208,16 @@ impl ProviderError {
             | Self::StreamingNotSupported { .. }
             | Self::InvalidRequest { .. }
             | Self::ContextWindowExceeded { .. }
-            | Self::ContentPolicyViolation { .. } => false,
+            | Self::ContentPolicyViolation { .. }
+            | Self::UnsupportedContent { .. } => false,
         }
     }
 
     /// Returns `true` if the error is recoverable by modifying the request.
     ///
     /// Recoverable errors include context window exceeded (trim history),
-    /// content policy violations (modify content), and rate limits (wait and retry).
+    /// content policy violations and unsupported content (modify content), and
+    /// rate limits (wait and retry).
     /// Unlike [`is_retriable`](Self::is_retriable), recoverable errors generally
     /// require changing the request before retrying.
     pub fn is_recoverable(&self) -> bool {
@@ -214,6 +225,7 @@ impl ProviderError {
             self,
             Self::ContextWindowExceeded { .. }
                 | Self::ContentPolicyViolation { .. }
+                | Self::UnsupportedContent { .. }
                 | Self::RateLimited { .. }
         )
     }
@@ -231,7 +243,8 @@ impl ProviderError {
             | Self::StreamingNotSupported { .. }
             | Self::InvalidRequest { .. }
             | Self::ContextWindowExceeded { .. }
-            | Self::ContentPolicyViolation { .. } => None,
+            | Self::ContentPolicyViolation { .. }
+            | Self::UnsupportedContent { .. } => None,
         }
     }
 
@@ -245,7 +258,8 @@ impl ProviderError {
             | Self::StreamingNotSupported { provider, .. }
             | Self::InvalidRequest { provider, .. }
             | Self::ContextWindowExceeded { provider, .. }
-            | Self::ContentPolicyViolation { provider, .. } => Some(*provider),
+            | Self::ContentPolicyViolation { provider, .. }
+            | Self::UnsupportedContent { provider, .. } => Some(*provider),
             Self::Cancelled | Self::Timeout(_) | Self::Stream(_) => None,
         }
     }
@@ -343,6 +357,10 @@ pub enum SessionError {
     Stream(#[from] StreamError),
     #[error("MCP error: {0}")]
     Mcp(#[from] McpToolError),
+    /// A turn was started with a message that does not have the user role.
+    /// The message was not added to history.
+    #[error("a turn must start with a user message, got a {role} message")]
+    NotUserMessage { role: Role },
 }
 
 /// Agent loop errors
@@ -478,6 +496,28 @@ pub enum ToolNameError {
     InvalidFormat,
     #[error("Tool name is too long")]
     TooLong,
+}
+
+/// Error when constructing an image source
+/// ([`Base64Data`](crate::types::Base64Data), [`ImageUrl`](crate::types::ImageUrl),
+/// [`ImageMediaType`](crate::types::ImageMediaType)).
+///
+/// Messages never include the image data or the full URL.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum ImageSourceError {
+    #[error("Image data cannot be empty")]
+    EmptyData,
+    #[error("Image data is not valid standard base64: {reason}")]
+    InvalidBase64 { reason: String },
+    #[error("Image URL is not valid: {reason}")]
+    InvalidUrl { reason: String },
+    #[error("Image URL scheme \"{scheme}\" is not supported. Use http or https")]
+    UnsupportedUrlScheme { scheme: String },
+    #[error(
+        "Image media type \"{media_type}\" is not supported. Use image/png, image/jpeg, image/gif or image/webp"
+    )]
+    UnsupportedMediaType { media_type: String },
 }
 
 /// Error when constructing a Temperature

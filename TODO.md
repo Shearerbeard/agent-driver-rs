@@ -15,6 +15,42 @@
 
 ---
 
+## ADR-0009 — Image Input
+
+Implemented on `feat/image-input`: image types and validation, mapping on all
+five providers, tool and MCP image results, message-taking entry points, and
+`/image` in the chat binary.
+
+- [x] Live on Anthropic (2026-12-18): base64 and URL user images, a
+      tool-result image from MCP.
+- [x] Live on the OpenAI Chat Completions path (2026-12-18, against
+      Anthropic's OpenAI-compatible endpoint with a custom model): user image,
+      undeclared-vision rejection, and tool-result images under `hoist`,
+      `marker` and `error`.
+- [x] Live on Ollama (2026-12-18): base64 user image and a URL image
+      rejected before sending (`gemma3`); tool-result image under `hoist`,
+      `marker` and `error` (`mistral-small3.2`, which has vision and tools).
+- [ ] Ollama: a request the server fails mid-stream is now an error, but
+      without the server's reason: `ollama-rs` prints that line and drops it.
+      Ollama rejects the `get-tiny-image` PNG from
+      `@modelcontextprotocol/server-everything` for a bad checksum; use a
+      different image tool for the Ollama tool-result test.
+- [ ] Run the image smoke tests in `docs/manual-testing.md` section 4 on
+      OpenAI itself (both surfaces), OpenRouter and Bedrock.
+- [ ] Confirm OpenAI returns a clear error when a text-only built-in model is
+      sent an image. Built-in models all report vision as supported.
+- [ ] Confirm array-form `function_call_output` works on OpenAI-compatible
+      Responses hosts, and tool-result images on non-Claude Bedrock models.
+- [ ] Decide how each provider should send `ToolResult::blocks(vec![])`.
+- [ ] Keep the response body when an SSE endpoint answers 200 with a
+      non-stream content type (`EventSourceError::InvalidContentType`).
+- [ ] Hoist pre-pass: clear remembered tool names at a user message, so an
+      orphaned tool message cannot take names from an earlier turn.
+- [ ] OpenAI Chat reasoning replay serializes `messages` twice per request.
+- [ ] Pruning policy for old images in history (ADR-0009 open question).
+
+---
+
 ## Wave 1: ADR-0002 — Thinking & Reasoning Support (Phase 0)
 
 **Status:** Proposed — correctness bug, multi-turn with thinking is broken.

@@ -19,6 +19,10 @@
 //! PROVIDER=openrouter cargo run --features "openrouter mcp" --bin chat -- \
 //!     --mcp-config servers.json
 //! ```
+//!
+//! Inside the chat, `/image <path or URL>` attaches an image to the next
+//! message. `--tool-image-policy` sets what happens to an image a tool
+//! returns on a provider whose tool messages are text-only.
 
 use std::io::{self, BufRead as _, Write as _};
 use std::sync::Arc;
@@ -26,7 +30,8 @@ use std::sync::Arc;
 use clap::Parser;
 
 use agent_driver::{
-    ModelId, SessionBuilder, SystemPrompt,
+    ContentBlock, ImageMediaType, ImageSource, Message, ModelId, Role, SessionBuilder,
+    SystemPrompt, ToolImagePolicy,
     agent::{AgentEvent, AgentLoop, AgentLoopConfig, AgentObserver, MaxToolDepth},
     config::ProviderConfig,
     provider::{CompletionConfig, Provider},
@@ -55,6 +60,49 @@ struct Args {
     /// Maximum tool execution depth (default: 25)
     #[arg(long, default_value = "25")]
     max_tool_depth: u32,
+
+    /// What to do with an image a tool returns when the provider's tool
+    /// messages are text-only (OpenAI Chat, OpenRouter, Ollama)
+    #[arg(long, value_enum, default_value = "hoist")]
+    tool_image_policy: ToolImagePolicyArg,
+}
+
+/// Command-line form of [`ToolImagePolicy`]
+#[derive(clap::ValueEnum, Debug, Clone, Copy)]
+enum ToolImagePolicyArg {
+    /// Attach the images in a user message after the tool results
+    Hoist,
+    /// Replace each image with a text marker
+    Marker,
+    /// Fail the tool call
+    Error,
+}
+
+impl From<ToolImagePolicyArg> for ToolImagePolicy {
+    fn from(arg: ToolImagePolicyArg) -> Self {
+        match arg {
+            ToolImagePolicyArg::Hoist => Self::Hoist,
+            ToolImagePolicyArg::Marker => Self::Marker,
+            ToolImagePolicyArg::Error => Self::Error,
+        }
+    }
+}
+
+/// Load an image for `/image`: an `http`/`https` URL is passed through
+/// unfetched, anything else is read as a file whose extension gives the type.
+fn load_image(target: &str) -> Result<ImageSource, Box<dyn std::error::Error>> {
+    let lowercase = target.to_ascii_lowercase();
+    if lowercase.starts_with("http://") || lowercase.starts_with("https://") {
+        return Ok(ImageSource::url(target)?);
+    }
+    let path = std::path::Path::new(target);
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .ok_or("the file needs an extension: png, jpg, jpeg, gif or webp")?;
+    let media_type: ImageMediaType = format!("image/{}", extension.to_ascii_lowercase()).parse()?;
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read '{target}': {e}"))?;
+    Ok(ImageSource::from_bytes(media_type, &bytes)?)
 }
 
 /// Observer that prints streaming output to stdout
@@ -180,6 +228,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ── Provider creation ──────────────────────────────────────────────
     let (provider, model_id, completion_config) = create_provider(config).await?;
+    let completion_config = completion_config.with_tool_image_policy(args.tool_image_policy.into());
 
     println!("Using model: {model_id}");
 
@@ -225,6 +274,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ── Main chat REPL ────────────────────────────────────────────────
     let stdin = io::stdin();
     let mut stdout = io::stdout();
+    // Images queued by /image, sent with the next message.
+    let mut pending_images: Vec<ImageSource> = Vec::new();
 
     loop {
         print!("> ");
@@ -247,7 +298,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if input == "/clear" {
             session.clear_messages().await;
+            pending_images.clear();
             println!("Conversation cleared.");
+            continue;
+        }
+        if let Some(target) = input
+            .strip_prefix("/image")
+            .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            let target = target.trim();
+            if target.is_empty() {
+                println!("Usage: /image <path or http(s) URL>");
+                continue;
+            }
+            match load_image(target) {
+                Ok(source) => {
+                    println!("Attached {source}. It is sent with your next message.");
+                    pending_images.push(source);
+                }
+                Err(e) => eprintln!("Could not attach image: {e}"),
+            }
             continue;
         }
         if input == "/tools" {
@@ -266,17 +336,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("Commands:");
             println!("  /quit, /exit - Exit the chat");
             println!("  /clear       - Clear conversation history");
+            println!("  /image <src> - Attach an image file or URL to the next message");
             println!("  /tools       - List registered tools");
             println!("  /help        - Show this help");
             continue;
         }
 
-        // Run the agent loop
+        // Run the agent loop. The images go after the text, and are dropped
+        // from the queue whether or not the turn succeeds.
+        let mut content = vec![ContentBlock::text(input)];
+        let sent_images = !pending_images.is_empty();
+        content.extend(pending_images.drain(..).map(ContentBlock::image));
         println!();
         match AgentLoop::new(&session)
             .with_config(agent_config.clone())
             .with_observer(ChatObserver)
-            .run(input)
+            .run_message(Message::new(Role::User, content))
             .await
         {
             Ok(outcome) => {
@@ -290,6 +365,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Err(e) => {
                 eprintln!("\nError: {e}");
+                if sent_images {
+                    // A message the provider rejected stays in history and
+                    // is resent with every later turn.
+                    eprintln!("If later messages fail the same way, use /clear to drop the image.");
+                }
                 println!();
             }
         }

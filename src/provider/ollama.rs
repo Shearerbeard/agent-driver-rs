@@ -22,6 +22,7 @@ use std::pin::Pin;
 use ollama_rs::Ollama;
 use ollama_rs::generation::chat::request::ChatMessageRequest;
 use ollama_rs::generation::chat::{ChatMessage, ChatMessageResponseStream, MessageRole};
+use ollama_rs::generation::images::Image;
 use ollama_rs::generation::tools::{
     ToolCall, ToolCallFunction, ToolFunctionInfo, ToolInfo, ToolType,
 };
@@ -34,8 +35,10 @@ use crate::streaming::{
     TokenUsage,
 };
 use crate::tool::ToolDefinition;
-use crate::types::{ContentBlock, Message, ModelId, Role, ToolCallId, ToolName};
+use crate::types::{ContentBlock, ImageSource, Message, ModelId, Role, ToolCallId, ToolName};
 
+use super::image_validation::tool_image_handling;
+use super::tool_image_hoist::{CallIdLabels, tool_images_for_text_only_tools};
 use super::{
     CompletionRequest, ModelInfo, Provider, ProviderCapabilities, ProviderContext, ProviderInfo,
 };
@@ -65,8 +68,9 @@ impl OllamaProvider {
             capabilities: ProviderCapabilities {
                 streaming: true,
                 tools: true,
-                // Image mapping is not wired for this provider yet (ADR-0009).
-                vision: crate::provider::VisionSupport::Unsupported,
+                // Depends on the model, which is not tracked here. Ollama
+                // takes inline image data only, and only on the message.
+                vision: crate::provider::VisionSupport::Supported,
                 image_urls: false,
                 tool_result_images: false,
                 extended_thinking: config.think.unwrap_or(false),
@@ -86,17 +90,34 @@ impl OllamaProvider {
         self.config.num_ctx.get()
     }
 
+    /// The request's conversation as Ollama messages. Tool messages are
+    /// text-only here, so tool-result images follow the request's policy.
+    /// Labels leave out call ids, which Ollama restarts on every response.
+    fn conversation_messages(&self, request: &CompletionRequest) -> Vec<ChatMessage> {
+        let outbound = tool_images_for_text_only_tools(
+            &request.messages,
+            tool_image_handling(&self.info.capabilities, request.config.tool_image_policy),
+            CallIdLabels::Omit,
+        );
+        self.convert_messages(&outbound)
+    }
+
     /// Convert our messages to Ollama format, preserving tool call round-trips
     fn convert_messages(&self, messages: &[Message]) -> Vec<ChatMessage> {
         messages
             .iter()
             .filter_map(|msg| match msg.role {
                 Role::User => {
-                    let text = extract_text(&msg.content);
-                    if text.is_empty() {
+                    let (text, images) = user_text_and_images(&msg.content);
+                    if text.is_empty() && images.is_empty() {
                         None
                     } else {
-                        Some(ChatMessage::new(MessageRole::User, text))
+                        let message = ChatMessage::new(MessageRole::User, text);
+                        Some(if images.is_empty() {
+                            message
+                        } else {
+                            message.with_images(images)
+                        })
                     }
                 }
                 Role::Assistant => {
@@ -180,6 +201,42 @@ fn extract_text(content: &[ContentBlock]) -> String {
     result
 }
 
+/// Text and images of a user message. Ollama attaches images to the message
+/// as a whole, so they follow the text in block order.
+///
+/// Ollama takes inline data only. A URL image is rejected by request
+/// validation; if a caller skips that, the image becomes a text marker so
+/// it is never dropped without a trace.
+fn user_text_and_images(content: &[ContentBlock]) -> (String, Vec<Image>) {
+    let mut text = extract_text(content);
+    let mut images = Vec::new();
+    for block in content {
+        match block {
+            ContentBlock::Image {
+                source: ImageSource::Base64 { data, .. },
+            } => images.push(Image::from_base64(data.as_str())),
+            ContentBlock::Image {
+                source: source @ ImageSource::Url { .. },
+            } => {
+                let marker = format!("[image not sent: {source}]");
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&marker);
+            }
+            ContentBlock::Text { .. }
+            | ContentBlock::Thinking { .. }
+            | ContentBlock::SignedThinking { .. }
+            | ContentBlock::RedactedThinking { .. }
+            | ContentBlock::OpaqueReasoning { .. }
+            | ContentBlock::EncryptedReasoning { .. }
+            | ContentBlock::ToolUse { .. }
+            | ContentBlock::ToolResult { .. } => {}
+        }
+    }
+    (text, images)
+}
+
 /// Extract text from ToolResult content blocks
 fn extract_tool_result_text(content: &[ContentBlock]) -> String {
     let mut result = String::new();
@@ -251,7 +308,7 @@ impl Provider for OllamaProvider {
             }
 
             // Add conversation messages
-            messages.extend(self.convert_messages(&request.messages));
+            messages.extend(self.conversation_messages(&request));
 
             // Build model options with num_ctx (critical for Ollama!)
             let mut options = ModelOptions::default().num_ctx(self.config.num_ctx.get() as u64);
@@ -936,12 +993,92 @@ mod tests {
         assert_eq!(config_no_think.think, None);
     }
 
+    #[test]
+    fn image_capabilities() {
+        let capabilities = make_test_provider().info().capabilities.clone();
+        assert_eq!(
+            capabilities.vision,
+            crate::provider::VisionSupport::Supported
+        );
+        assert!(!capabilities.image_urls);
+        assert!(!capabilities.tool_result_images);
+    }
+
     #[tokio::test]
     async fn complete_stream_validates_image_content() {
         crate::provider::image_validation::assert_provider_rejects_misplaced_image(
             &make_test_provider(),
         )
         .await;
+    }
+
+    #[test]
+    fn user_images_attach_to_the_message() {
+        use crate::types::ImageMediaType;
+
+        let provider = make_test_provider();
+        let source = ImageSource::from_bytes(ImageMediaType::Png, b"hello").unwrap();
+        let converted = provider.convert_messages(&[
+            Message::new(
+                Role::User,
+                vec![
+                    ContentBlock::text("what is this?"),
+                    ContentBlock::image(source.clone()),
+                ],
+            ),
+            // An image-only message is still sent.
+            Message::new(Role::User, vec![ContentBlock::image(source)]),
+        ]);
+
+        let wire = serde_json::to_value(&converted).unwrap();
+        assert_eq!(wire[0]["content"], "what is this?");
+        assert_eq!(wire[0]["images"], json!(["aGVsbG8="]));
+        assert_eq!(wire[1]["role"], "user");
+        assert_eq!(wire[1]["images"], json!(["aGVsbG8="]));
+    }
+
+    #[test]
+    fn tool_result_image_is_hoisted_without_call_ids() {
+        use crate::types::{ImageMediaType, ToolResultBlock};
+
+        let provider = make_test_provider();
+        let request = CompletionRequest::new(
+            ModelId::new("llama3.2").unwrap(),
+            vec![
+                Message::new(
+                    Role::Assistant,
+                    vec![ContentBlock::ToolUse {
+                        id: ToolCallId::new("call_0"),
+                        name: ToolName::new("screenshot").unwrap(),
+                        input: json!({}),
+                    }],
+                ),
+                Message::tool_result(
+                    ToolCallId::new("call_0"),
+                    vec![ToolResultBlock::Image {
+                        source: ImageSource::from_bytes(ImageMediaType::Png, b"hello").unwrap(),
+                    }],
+                    false,
+                ),
+            ],
+        );
+
+        let wire = serde_json::to_value(provider.conversation_messages(&request)).unwrap();
+
+        assert_eq!(wire.as_array().unwrap().len(), 3);
+        assert_eq!(wire[1]["role"], "tool");
+        assert_eq!(
+            wire[1]["content"],
+            "[image 1 attached in the next user message]"
+        );
+        assert_eq!(wire[2]["role"], "user");
+        let text = wire[2]["content"].as_str().unwrap();
+        assert!(
+            text.ends_with("Image 1: output of tool `screenshot`"),
+            "{text}"
+        );
+        assert!(!text.contains("call_0"), "{text}");
+        assert_eq!(wire[2]["images"], json!(["aGVsbG8="]));
     }
 
     // --- Helper ---

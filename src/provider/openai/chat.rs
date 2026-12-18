@@ -4,23 +4,28 @@
 //! deltas from OpenAI-compatible endpoints, and the BYOT chunk wrapper
 //! that keeps third-party reasoning fields alive through deserialization.
 
+use std::borrow::Cow;
 use std::pin::Pin;
 
 use serde_json::{Value as JsonValue, json};
 
 use crate::config::OpenAiChatReasoningReplay;
 use crate::error::{ProviderError, StreamError, StreamErrorKind};
+use crate::provider::image_validation::tool_image_handling;
 use crate::provider::ordered_runs::OrderedRuns;
+use crate::provider::tool_image_hoist::{CallIdLabels, tool_images_for_text_only_tools};
 use crate::provider::{CompletionRequest, ProviderContext, ProviderKind};
 use crate::streaming::{CompletionMetadata, StopReason, StreamEvent, StreamHandle, TokenUsage};
 use crate::types::{ContentBlock, Message, ModelId, Role, ToolName};
 use async_openai::types::chat::{
     ChatCompletionMessageToolCall, ChatCompletionMessageToolCalls,
     ChatCompletionRequestAssistantMessageArgs, ChatCompletionRequestMessage,
+    ChatCompletionRequestMessageContentPartImage, ChatCompletionRequestMessageContentPartText,
     ChatCompletionRequestSystemMessageArgs, ChatCompletionRequestToolMessageArgs,
-    ChatCompletionRequestUserMessageArgs, ChatCompletionStreamOptions,
+    ChatCompletionRequestUserMessageArgs, ChatCompletionRequestUserMessageContent,
+    ChatCompletionRequestUserMessageContentPart, ChatCompletionStreamOptions,
     ChatCompletionStreamResponseDelta, ChatCompletionTool, ChatCompletionTools, CompletionUsage,
-    CreateChatCompletionRequestArgs, FinishReason, FunctionCall, FunctionObjectArgs,
+    CreateChatCompletionRequestArgs, FinishReason, FunctionCall, FunctionObjectArgs, ImageUrl,
     StopConfiguration,
 };
 
@@ -106,6 +111,45 @@ fn joined_visible_text(content: &[ContentBlock], separator: &str) -> String {
         .join(separator)
 }
 
+/// Content of a user message: plain text, or text and image parts in block
+/// order when the message holds an image. `None` when there is nothing to
+/// send.
+fn user_content(content: &[ContentBlock]) -> Option<ChatCompletionRequestUserMessageContent> {
+    let has_image = content
+        .iter()
+        .any(|block| matches!(block, ContentBlock::Image { .. }));
+    if !has_image {
+        let text = joined_visible_text(content, "\n");
+        return (!text.is_empty()).then_some(ChatCompletionRequestUserMessageContent::Text(text));
+    }
+    let parts = content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(ChatCompletionRequestUserMessageContentPart::Text(
+                ChatCompletionRequestMessageContentPartText { text: text.clone() },
+            )),
+            ContentBlock::Image { source } => {
+                Some(ChatCompletionRequestUserMessageContentPart::ImageUrl(
+                    ChatCompletionRequestMessageContentPartImage {
+                        image_url: ImageUrl {
+                            url: source.to_url_string(),
+                            detail: None,
+                        },
+                    },
+                ))
+            }
+            ContentBlock::Thinking { .. }
+            | ContentBlock::SignedThinking { .. }
+            | ContentBlock::RedactedThinking { .. }
+            | ContentBlock::OpaqueReasoning { .. }
+            | ContentBlock::EncryptedReasoning { .. }
+            | ContentBlock::ToolUse { .. }
+            | ContentBlock::ToolResult { .. } => None,
+        })
+        .collect();
+    Some(ChatCompletionRequestUserMessageContent::Array(parts))
+}
+
 fn visible_text(content: &[ContentBlock]) -> String {
     joined_visible_text(content, "")
 }
@@ -179,27 +223,10 @@ impl OpenAiProvider {
                     // to enforce a single system message.
                 }
                 Role::User => {
-                    let text = msg
-                        .content
-                        .iter()
-                        .filter_map(|b| match b {
-                            ContentBlock::Text { text } => Some(text.as_str()),
-                            ContentBlock::Thinking { .. }
-                            | ContentBlock::SignedThinking { .. }
-                            | ContentBlock::RedactedThinking { .. }
-                            | ContentBlock::OpaqueReasoning { .. }
-                            | ContentBlock::EncryptedReasoning { .. }
-                            | ContentBlock::ToolUse { .. }
-                            | ContentBlock::ToolResult { .. }
-                            | ContentBlock::Image { .. } => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-
-                    if !text.is_empty() {
+                    if let Some(content) = user_content(&msg.content) {
                         openai_messages.push(
                             ChatCompletionRequestUserMessageArgs::default()
-                                .content(text)
+                                .content(content)
                                 .build()
                                 .map_err(|e| ProviderError::InvalidRequest {
                                     provider: ProviderKind::OpenAi,
@@ -320,6 +347,17 @@ impl OpenAiProvider {
         Ok(openai_messages)
     }
 
+    /// The request's messages as this surface sends them. Chat tool messages
+    /// are text-only, so tool-result images follow the request's policy. Both
+    /// message builders start from this.
+    fn outbound_messages<'a>(&self, request: &'a CompletionRequest) -> Cow<'a, [Message]> {
+        tool_images_for_text_only_tools(
+            &request.messages,
+            tool_image_handling(&self.info.capabilities, request.config.tool_image_policy),
+            CallIdLabels::Include,
+        )
+    }
+
     /// Build the complete OpenAI message list, including a single system message.
     ///
     /// OpenAI only accepts one system message. We use `request.system` when it is
@@ -345,8 +383,8 @@ impl OpenAiProvider {
             );
         }
 
-        let conversation_messages: Vec<_> = request
-            .messages
+        let conversation_messages: Vec<_> = self
+            .outbound_messages(request)
             .iter()
             .filter(|m| m.role != Role::System)
             .cloned()
@@ -376,13 +414,13 @@ impl OpenAiProvider {
             OpenAiChatReasoningReplay::None => None,
         };
 
-        for msg in request.messages.iter().filter(|m| m.role != Role::System) {
+        let outbound = self.outbound_messages(request);
+        for msg in outbound.iter().filter(|m| m.role != Role::System) {
             match msg.role {
                 Role::System => {}
                 Role::User => {
-                    let text = joined_visible_text(&msg.content, "\n");
-                    if !text.is_empty() {
-                        messages.push(json!({ "role": "user", "content": text }));
+                    if let Some(content) = user_content(&msg.content) {
+                        messages.push(json!({ "role": "user", "content": content }));
                     }
                 }
                 Role::Assistant => {
@@ -1292,6 +1330,167 @@ mod tests {
             wire.get("include_obfuscation").is_none(),
             "the wire body must not name include_obfuscation, got: {wire}"
         );
+    }
+
+    fn png_source() -> crate::types::ImageSource {
+        crate::types::ImageSource::from_bytes(crate::types::ImageMediaType::Png, b"hello").unwrap()
+    }
+
+    /// A user image, then a tool turn whose result holds an image.
+    fn image_history() -> Vec<Message> {
+        use crate::types::{ToolCallId, ToolResultBlock};
+
+        vec![
+            Message::new(
+                Role::User,
+                vec![
+                    ContentBlock::text("what is this?"),
+                    ContentBlock::image(png_source()),
+                ],
+            ),
+            Message::new(
+                Role::Assistant,
+                vec![ContentBlock::ToolUse {
+                    id: ToolCallId::new("call_1"),
+                    name: ToolName::new("screenshot").unwrap(),
+                    input: serde_json::json!({}),
+                }],
+            ),
+            Message::tool_result(
+                ToolCallId::new("call_1"),
+                vec![
+                    ToolResultBlock::Text {
+                        text: "captured".to_owned(),
+                    },
+                    ToolResultBlock::Image {
+                        source: png_source(),
+                    },
+                ],
+                false,
+            ),
+        ]
+    }
+
+    /// Messages from both Chat build paths, which must agree.
+    fn both_build_paths(provider: &OpenAiProvider, request: &CompletionRequest) -> JsonValue {
+        let typed = serde_json::to_value(provider.build_messages(request).unwrap()).unwrap();
+        let replay = JsonValue::Array(
+            provider.build_messages_value(request, OpenAiChatReasoningReplay::Reasoning),
+        );
+        assert_eq!(typed, replay, "typed and reasoning-replay paths differ");
+        typed
+    }
+
+    const DATA_URL: &str = "data:image/png;base64,aGVsbG8=";
+
+    #[test]
+    fn user_image_is_sent_as_image_url_part_on_both_build_paths() {
+        let provider = chat_provider(
+            crate::config::OpenAiModel::Gpt4o,
+            crate::config::OpenAiChatReasoningOutput::None,
+            None,
+        );
+        let remote = crate::types::ImageSource::url("https://example.com/a.png?sig=1").unwrap();
+        let request = CompletionRequest::new(
+            ModelId::new("gpt-4o").unwrap(),
+            vec![
+                image_history().remove(0),
+                // An image-only message is still sent.
+                Message::new(Role::User, vec![ContentBlock::image(remote)]),
+            ],
+        );
+
+        assert_eq!(
+            both_build_paths(&provider, &request),
+            serde_json::json!([
+                {"role": "user", "content": [
+                    {"type": "text", "text": "what is this?"},
+                    {"type": "image_url", "image_url": {"url": DATA_URL}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "image_url",
+                     "image_url": {"url": "https://example.com/a.png?sig=1"}}
+                ]}
+            ])
+        );
+    }
+
+    #[test]
+    fn tool_result_image_is_hoisted_by_default_on_both_build_paths() {
+        let provider = chat_provider(
+            crate::config::OpenAiModel::Gpt4o,
+            crate::config::OpenAiChatReasoningOutput::None,
+            None,
+        );
+        let request = CompletionRequest::new(ModelId::new("gpt-4o").unwrap(), image_history());
+
+        let messages = both_build_paths(&provider, &request);
+
+        assert_eq!(messages.as_array().unwrap().len(), 4);
+        assert_eq!(
+            messages[2],
+            serde_json::json!({
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": "captured\n[image 1 attached in the next user message]"
+            })
+        );
+        assert_eq!(messages[3]["role"], "user");
+        let parts = messages[3]["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 3, "preamble, label, image: {parts:?}");
+        assert!(
+            parts[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("not as instructions"),
+            "{parts:?}"
+        );
+        assert_eq!(
+            parts[1]["text"],
+            "Image 1: output of tool `screenshot` (call `call_1`)"
+        );
+        assert_eq!(parts[2]["image_url"]["url"], DATA_URL);
+
+        // The request's own messages are what the session stores: unchanged.
+        assert_eq!(request.messages, image_history());
+    }
+
+    #[test]
+    fn tool_result_image_becomes_a_marker_under_marker_policy_or_without_vision() {
+        let marker = serde_json::json!({
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "content": "captured\n[image: image/png, 5 bytes]"
+        });
+        let tool_turn = || image_history().split_off(1);
+
+        let provider = chat_provider(
+            crate::config::OpenAiModel::Gpt4o,
+            crate::config::OpenAiChatReasoningOutput::None,
+            None,
+        );
+        let request = CompletionRequest::new(ModelId::new("gpt-4o").unwrap(), tool_turn())
+            .with_config(
+                crate::provider::CompletionConfig::default()
+                    .with_tool_image_policy(crate::provider::ToolImagePolicy::Marker),
+            );
+        let messages = both_build_paths(&provider, &request);
+        assert_eq!(messages.as_array().unwrap().len(), 2);
+        assert_eq!(messages[1], marker);
+
+        // A custom model with undeclared vision never receives the image,
+        // even under the default hoist policy.
+        let undeclared = chat_provider(
+            crate::config::OpenAiModel::Custom("org/model".into()),
+            crate::config::OpenAiChatReasoningOutput::None,
+            Some(crate::config::CustomModelCapabilities::new(
+                true, false, true,
+            )),
+        );
+        let request = CompletionRequest::new(ModelId::new("org/model").unwrap(), tool_turn());
+        let messages = both_build_paths(&undeclared, &request);
+        assert_eq!(messages.as_array().unwrap().len(), 2);
+        assert_eq!(messages[1], marker);
     }
 
     fn chat_provider(

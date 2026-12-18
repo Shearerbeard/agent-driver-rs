@@ -6,15 +6,22 @@ commit history.
 
 ## [Unreleased]
 
-- Added the types for image input (ADR-0009): `ImageSource` (validated
-  base64 data or an `http`/`https` URL), `ContentBlock::Image`,
-  `ToolResultContent::Blocks`, `ToolImagePolicy`, `VisionSupport` and
-  `ProviderError::UnsupportedContent`. Every built-in provider now validates
-  image content before sending. No provider maps images yet, so image
-  requests are rejected. Breaking: `ProviderCapabilities.vision` is a
-  `VisionSupport`, and `CompletionConfig` and `CustomModelCapabilities` each
-  gain a field. Custom OpenAI models can declare vision with
-  `OPENAI_CUSTOM_VISION` or `CustomModelCapabilities::with_vision`.
+- Added image input (ADR-0009). A user message can hold
+  `ContentBlock::Image`, and a tool result can hold images through
+  `ToolResultContent::Blocks`. An `ImageSource` is validated base64 data or
+  an `http`/`https` URL; Bedrock and Ollama take base64 only. Anthropic,
+  Bedrock and OpenAI Responses send tool-result images inside the tool
+  result. OpenAI Chat, OpenRouter and Ollama have text-only tool messages, so
+  `CompletionConfig::tool_image_policy` decides: `Hoist` (default) attaches
+  the images in a synthetic user message after the tool results, `Marker`
+  replaces them with text, `Error` rejects the request. Requests are
+  validated before sending and fail with `ProviderError::UnsupportedContent`.
+  A custom OpenAI model must declare vision with `OPENAI_CUSTOM_VISION` or
+  `CustomModelCapabilities::with_vision` before it is sent a user image.
+  Breaking: `ProviderCapabilities.vision` is a `VisionSupport`,
+  `CompletionConfig` and `CustomModelCapabilities` each gain a field, and
+  `Message::tool_result` takes `impl Into<ToolResultContent>`. Tools and MCP
+  servers cannot return images yet.
 - Fixed `max_history` trimming splitting a tool turn. An assistant tool call
   and its results are now dropped or kept together. A turn that straddles
   the limit is dropped whole, so the history can hold fewer messages than the

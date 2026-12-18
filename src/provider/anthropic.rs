@@ -21,8 +21,11 @@ use crate::streaming::{
     TokenUsage,
 };
 use crate::tool::ToolFormat;
-use crate::types::{ContentBlock, ModelId, ToolCallId, ToolName};
+use crate::types::{
+    ContentBlock, ImageSource, ModelId, ToolCallId, ToolName, ToolResultBlock, ToolResultContent,
+};
 
+use super::image_validation::{ToolImageHandling, tool_image_handling};
 use super::{
     CompletionRequest, ModelInfo, Provider, ProviderCapabilities, ProviderContext, ProviderInfo,
 };
@@ -51,10 +54,10 @@ impl AnthropicProvider {
             capabilities: ProviderCapabilities {
                 streaming: true,
                 tools: true,
-                // Image mapping is not wired for this provider yet (ADR-0009).
-                vision: crate::provider::VisionSupport::Unsupported,
-                image_urls: false,
-                tool_result_images: false,
+                // Depends on the model, which is not tracked here.
+                vision: crate::provider::VisionSupport::Supported,
+                image_urls: true,
+                tool_result_images: true,
                 extended_thinking: config.thinking.is_some(),
                 max_context_tokens: Some(200_000),
             },
@@ -128,10 +131,12 @@ impl AnthropicProvider {
         // Add messages. A message whose blocks all drop in serialization
         // (e.g. an OpenAI encrypted-reasoning-only assistant turn) is
         // omitted: the API rejects empty content arrays.
+        let tool_images =
+            tool_image_handling(&self.info.capabilities, request.config.tool_image_policy);
         let messages: Vec<JsonValue> = request
             .messages
             .iter()
-            .filter_map(|msg| self.serialize_message(msg))
+            .filter_map(|msg| self.serialize_message(msg, tool_images))
             .collect();
         body["messages"] = JsonValue::Array(messages);
 
@@ -148,7 +153,11 @@ impl AnthropicProvider {
 
     /// Serialize a message for the API. Returns `None` when every block
     /// is dropped and the message would serialize to empty content.
-    fn serialize_message(&self, msg: &crate::types::Message) -> Option<JsonValue> {
+    fn serialize_message(
+        &self,
+        msg: &crate::types::Message,
+        tool_images: ToolImageHandling,
+    ) -> Option<JsonValue> {
         let role = match msg.role {
             crate::types::Role::User => "user",
             crate::types::Role::Assistant => "assistant",
@@ -188,20 +197,17 @@ impl AnthropicProvider {
                 ContentBlock::EncryptedReasoning { .. } => None,
                 // Opaque Bedrock bytes have no Anthropic wire form.
                 ContentBlock::OpaqueReasoning { .. } => None,
-                ContentBlock::Image { .. } => None,
+                ContentBlock::Image { source } => Some(image_block(source)),
                 ContentBlock::ToolResult {
                     tool_use_id,
                     content,
                     is_error,
-                } => {
-                    let content_str = content.summary().into_owned();
-                    Some(serde_json::json!({
-                        "type": "tool_result",
-                        "tool_use_id": tool_use_id.as_str(),
-                        "content": content_str,
-                        "is_error": is_error
-                    }))
-                }
+                } => Some(serde_json::json!({
+                    "type": "tool_result",
+                    "tool_use_id": tool_use_id.as_str(),
+                    "content": tool_result_content(content, tool_images),
+                    "is_error": is_error
+                })),
             })
             .collect();
 
@@ -238,6 +244,45 @@ impl AnthropicProvider {
             HeaderValue::from_static(ANTHROPIC_VERSION),
         );
         Ok(headers)
+    }
+}
+
+/// An image as an Anthropic content block.
+fn image_block(source: &ImageSource) -> JsonValue {
+    let source = match source {
+        ImageSource::Base64 { media_type, data } => serde_json::json!({
+            "type": "base64",
+            "media_type": media_type.as_mime(),
+            "data": data.as_str()
+        }),
+        ImageSource::Url { url } => serde_json::json!({
+            "type": "url",
+            "url": url.as_str()
+        }),
+    };
+    serde_json::json!({ "type": "image", "source": source })
+}
+
+/// Tool result content: a plain string, or text and image blocks when the
+/// result holds images that are sent natively.
+fn tool_result_content(content: &ToolResultContent, tool_images: ToolImageHandling) -> JsonValue {
+    match content {
+        ToolResultContent::Blocks(blocks)
+            if tool_images == ToolImageHandling::Native && content.has_images() =>
+        {
+            blocks
+                .iter()
+                .map(|block| match block {
+                    ToolResultBlock::Text { text } => {
+                        serde_json::json!({ "type": "text", "text": text })
+                    }
+                    ToolResultBlock::Image { source } => image_block(source),
+                })
+                .collect()
+        }
+        ToolResultContent::Text(_) | ToolResultContent::Blocks(_) => {
+            JsonValue::String(content.summary().into_owned())
+        }
     }
 }
 
@@ -601,16 +646,117 @@ struct ErrorData {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn complete_stream_validates_image_content() {
+    fn fixture_provider() -> AnthropicProvider {
         let config: AnthropicConfig = serde_json::from_value(serde_json::json!({
             "api_key": "offline-fixture",
             "model": "claude-sonnet-4",
             "max_tokens": 100
         }))
         .unwrap();
-        let provider = AnthropicProvider::new(config).unwrap();
-        crate::provider::image_validation::assert_provider_rejects_misplaced_image(&provider).await;
+        AnthropicProvider::new(config).unwrap()
+    }
+
+    fn request_messages(messages: Vec<crate::types::Message>) -> JsonValue {
+        let request = CompletionRequest::new(ModelId::new("claude-sonnet-4").unwrap(), messages);
+        fixture_provider().build_request_body(&request)["messages"].take()
+    }
+
+    #[test]
+    fn image_capabilities() {
+        let capabilities = fixture_provider().info().capabilities.clone();
+        assert_eq!(
+            capabilities.vision,
+            crate::provider::VisionSupport::Supported
+        );
+        assert!(capabilities.image_urls);
+        assert!(capabilities.tool_result_images);
+    }
+
+    #[tokio::test]
+    async fn complete_stream_validates_image_content() {
+        crate::provider::image_validation::assert_provider_rejects_misplaced_image(
+            &fixture_provider(),
+        )
+        .await;
+    }
+
+    #[test]
+    fn user_images_are_sent_as_image_blocks() {
+        use crate::types::{ImageMediaType, Message, Role};
+
+        let inline = ImageSource::from_bytes(ImageMediaType::Jpeg, b"hello").unwrap();
+        let remote = ImageSource::url("https://example.com/a.png?sig=1").unwrap();
+        let messages = request_messages(vec![
+            Message::new(
+                Role::User,
+                vec![
+                    ContentBlock::text("what is this?"),
+                    ContentBlock::image(inline),
+                ],
+            ),
+            // An image-only message is still sent.
+            Message::new(Role::User, vec![ContentBlock::image(remote)]),
+        ]);
+
+        assert_eq!(
+            messages,
+            serde_json::json!([
+                {"role": "user", "content": [
+                    {"type": "text", "text": "what is this?"},
+                    {"type": "image", "source": {
+                        "type": "base64", "media_type": "image/jpeg", "data": "aGVsbG8="
+                    }}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "image", "source": {
+                        "type": "url", "url": "https://example.com/a.png?sig=1"
+                    }}
+                ]}
+            ])
+        );
+    }
+
+    #[test]
+    fn tool_result_images_are_sent_inside_the_tool_result() {
+        use crate::types::{ImageMediaType, Message};
+
+        let source = ImageSource::from_bytes(ImageMediaType::Png, b"hello").unwrap();
+        let messages = request_messages(vec![
+            Message::tool_result(
+                ToolCallId::new("call_1"),
+                vec![
+                    ToolResultBlock::Text {
+                        text: "screenshot".to_owned(),
+                    },
+                    ToolResultBlock::Image { source },
+                ],
+                false,
+            ),
+            // Blocks without an image stay a plain string.
+            Message::tool_result(
+                ToolCallId::new("call_2"),
+                vec![
+                    ToolResultBlock::Text {
+                        text: "a".to_owned(),
+                    },
+                    ToolResultBlock::Text {
+                        text: "b".to_owned(),
+                    },
+                ],
+                false,
+            ),
+        ]);
+
+        assert_eq!(
+            messages[0]["content"][0]["content"],
+            serde_json::json!([
+                {"type": "text", "text": "screenshot"},
+                {"type": "image", "source": {
+                    "type": "base64", "media_type": "image/png", "data": "aGVsbG8="
+                }}
+            ])
+        );
+        assert_eq!(messages[1]["content"][0]["content"], "a\nb");
     }
 
     #[test]

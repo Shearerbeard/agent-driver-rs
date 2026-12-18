@@ -15,9 +15,10 @@ use std::pin::Pin;
 use aws_config::BehaviorVersion;
 use aws_sdk_bedrockruntime::Client;
 use aws_sdk_bedrockruntime::types::{
-    ContentBlock as BedrockContentBlock, ConversationRole, Message as BedrockMessage,
-    SystemContentBlock, Tool, ToolConfiguration, ToolInputSchema, ToolResultBlock,
-    ToolResultContentBlock, ToolSpecification, ToolUseBlock,
+    ContentBlock as BedrockContentBlock, ConversationRole, ImageBlock, ImageFormat,
+    ImageSource as BedrockImageSource, Message as BedrockMessage, SystemContentBlock, Tool,
+    ToolConfiguration, ToolInputSchema, ToolResultBlock, ToolResultContentBlock, ToolSpecification,
+    ToolUseBlock,
 };
 use aws_smithy_types::{Blob, Document};
 
@@ -30,7 +31,10 @@ use crate::streaming::{
     CompletionMetadata, ContentBlockType, StopReason, StreamDelta, StreamEvent, StreamHandle,
     TokenUsage,
 };
-use crate::types::{ContentBlock, ModelId, ToolCallId, ToolName};
+use crate::types::{
+    ContentBlock, ImageMediaType, ImageSource, ModelId, ToolCallId, ToolName,
+    ToolResultBlock as DriverToolResultBlock, ToolResultContent,
+};
 
 use super::{
     CompletionRequest, ModelInfo, Provider, ProviderCapabilities, ProviderContext, ProviderInfo,
@@ -56,20 +60,7 @@ impl BedrockProvider {
 
         let client = Client::new(&aws_config);
 
-        let info = ProviderInfo {
-            kind: super::ProviderKind::Bedrock,
-            name: "AWS Bedrock",
-            capabilities: ProviderCapabilities {
-                streaming: true,
-                tools: true,
-                // Image mapping is not wired for this provider yet (ADR-0009).
-                vision: crate::provider::VisionSupport::Unsupported,
-                image_urls: false,
-                tool_result_images: false,
-                extended_thinking: config.thinking.is_some(),
-                max_context_tokens: Some(200_000),
-            },
-        };
+        let info = provider_info(&config);
 
         Ok(Self {
             config,
@@ -282,7 +273,9 @@ fn convert_messages(
                 // OpenAI Responses replay token: no Bedrock wire
                 // equivalent, dropped rather than guessed at.
                 ContentBlock::EncryptedReasoning { .. } => continue,
-                ContentBlock::Image { .. } => continue,
+                ContentBlock::Image { source } => {
+                    content_blocks.push(BedrockContentBlock::Image(image_block(source)?));
+                }
                 ContentBlock::ToolUse { id, name, input } => {
                     content_blocks.push(BedrockContentBlock::ToolUse(
                         ToolUseBlock::builder()
@@ -310,11 +303,10 @@ fn convert_messages(
                     content,
                     is_error,
                 } => {
-                    let content_str = content.summary().into_owned();
                     content_blocks.push(BedrockContentBlock::ToolResult(
                         ToolResultBlock::builder()
                             .tool_use_id(tool_use_id.as_str())
-                            .content(ToolResultContentBlock::Text(content_str))
+                            .set_content(Some(tool_result_content(content)?))
                             .status(if *is_error {
                                 aws_sdk_bedrockruntime::types::ToolResultStatus::Error
                             } else {
@@ -619,6 +611,77 @@ impl StreamState {
             vec![Ok(StreamEvent::ContentBlockStart { index, block_type })]
         } else {
             Vec::new()
+        }
+    }
+}
+
+/// Provider identity and capabilities for a Bedrock configuration.
+fn provider_info(config: &BedrockConfig) -> ProviderInfo {
+    ProviderInfo {
+        kind: super::ProviderKind::Bedrock,
+        name: "AWS Bedrock",
+        capabilities: ProviderCapabilities {
+            streaming: true,
+            tools: true,
+            // Depends on the model, which is not tracked here. Converse
+            // takes image bytes only, so there is no URL form.
+            vision: crate::provider::VisionSupport::Supported,
+            image_urls: false,
+            tool_result_images: true,
+            extended_thinking: config.thinking.is_some(),
+            max_context_tokens: Some(200_000),
+        },
+    }
+}
+
+/// An inline image as a Bedrock image block.
+///
+/// Converse takes raw bytes and has no URL form. A URL source is rejected by
+/// request validation; the error here covers callers that skip it.
+fn image_block(source: &ImageSource) -> Result<ImageBlock, ProviderError> {
+    let invalid = |message: String| ProviderError::InvalidRequest {
+        provider: super::ProviderKind::Bedrock,
+        message,
+    };
+    let ImageSource::Base64 { media_type, data } = source else {
+        return Err(invalid(
+            "Bedrock has no URL form for images; send the image as base64 data".to_owned(),
+        ));
+    };
+    let format = match media_type {
+        ImageMediaType::Png => ImageFormat::Png,
+        ImageMediaType::Jpeg => ImageFormat::Jpeg,
+        ImageMediaType::Gif => ImageFormat::Gif,
+        ImageMediaType::Webp => ImageFormat::Webp,
+    };
+    ImageBlock::builder()
+        .format(format)
+        .source(BedrockImageSource::Bytes(Blob::new(data.decode())))
+        .build()
+        .map_err(|e| invalid(format!("Failed to build image block: {e}")))
+}
+
+/// Tool result content. A result without images stays one text block; with
+/// images, each block maps to a text or image block in order.
+fn tool_result_content(
+    content: &ToolResultContent,
+) -> Result<Vec<ToolResultContentBlock>, ProviderError> {
+    match content {
+        ToolResultContent::Blocks(blocks) if content.has_images() => blocks
+            .iter()
+            .map(|block| match block {
+                DriverToolResultBlock::Text { text } => {
+                    Ok(ToolResultContentBlock::Text(text.clone()))
+                }
+                DriverToolResultBlock::Image { source } => {
+                    image_block(source).map(ToolResultContentBlock::Image)
+                }
+            })
+            .collect(),
+        ToolResultContent::Text(_) | ToolResultContent::Blocks(_) => {
+            Ok(vec![ToolResultContentBlock::Text(
+                content.summary().into_owned(),
+            )])
         }
     }
 }
@@ -938,6 +1001,87 @@ mod tests {
             })
             .collect();
         Message::new(Role::Assistant, blocks)
+    }
+
+    #[test]
+    fn user_image_becomes_an_image_block_with_decoded_bytes() {
+        use crate::types::ImageMediaType;
+
+        let source = ImageSource::from_bytes(ImageMediaType::Webp, b"hello").unwrap();
+        // An image-only user message is still sent.
+        let messages = vec![Message::new(Role::User, vec![ContentBlock::image(source)])];
+
+        let bedrock = convert_messages(&messages, false, ReasoningTarget::Legacy).unwrap();
+
+        assert_eq!(bedrock.len(), 1);
+        let [BedrockContentBlock::Image(image)] = bedrock[0].content() else {
+            panic!("expected one image block, got {:?}", bedrock[0].content());
+        };
+        assert_eq!(image.format(), &ImageFormat::Webp);
+        let Some(BedrockImageSource::Bytes(bytes)) = image.source() else {
+            panic!("expected inline bytes");
+        };
+        assert_eq!(bytes.as_ref(), b"hello");
+    }
+
+    #[test]
+    fn tool_result_image_is_sent_inside_the_tool_result() {
+        use crate::types::ImageMediaType;
+
+        let source = ImageSource::from_bytes(ImageMediaType::Png, b"hello").unwrap();
+        let messages = vec![Message::tool_result(
+            ToolCallId::new("tu1"),
+            vec![
+                DriverToolResultBlock::Text {
+                    text: "screenshot".to_owned(),
+                },
+                DriverToolResultBlock::Image { source },
+            ],
+            false,
+        )];
+
+        let bedrock = convert_messages(&messages, false, ReasoningTarget::Legacy).unwrap();
+
+        let [BedrockContentBlock::ToolResult(result)] = bedrock[0].content() else {
+            panic!("expected one tool result, got {:?}", bedrock[0].content());
+        };
+        let [
+            ToolResultContentBlock::Text(text),
+            ToolResultContentBlock::Image(image),
+        ] = result.content()
+        else {
+            panic!("expected text then image, got {:?}", result.content());
+        };
+        assert_eq!(text, "screenshot");
+        assert_eq!(image.format(), &ImageFormat::Png);
+    }
+
+    #[test]
+    fn url_image_is_an_invalid_request_when_validation_is_skipped() {
+        let source = ImageSource::url("https://example.com/a.png").unwrap();
+        let messages = vec![Message::new(Role::User, vec![ContentBlock::image(source)])];
+
+        let error = convert_messages(&messages, false, ReasoningTarget::Legacy).unwrap_err();
+
+        assert!(
+            matches!(error, ProviderError::InvalidRequest { .. }),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn every_media_type_maps_to_its_bedrock_format() {
+        use crate::types::ImageMediaType;
+
+        for (media_type, format) in [
+            (ImageMediaType::Png, ImageFormat::Png),
+            (ImageMediaType::Jpeg, ImageFormat::Jpeg),
+            (ImageMediaType::Gif, ImageFormat::Gif),
+            (ImageMediaType::Webp, ImageFormat::Webp),
+        ] {
+            let source = ImageSource::from_bytes(media_type, b"x").unwrap();
+            assert_eq!(image_block(&source).unwrap().format(), &format);
+        }
     }
 
     /// Build a tool-result message.

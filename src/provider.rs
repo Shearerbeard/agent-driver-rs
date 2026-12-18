@@ -2,10 +2,11 @@
 //!
 //! This module defines the core `Provider` trait that all LLM providers implement.
 
-mod image_validation;
+pub(crate) mod image_validation;
 pub(crate) mod ordered_runs;
 mod retry;
 pub(crate) mod stream_adapter;
+pub(crate) mod tool_image_hoist;
 
 pub use image_validation::validate_image_content;
 pub use retry::{RetryConfig, with_retry};

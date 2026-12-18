@@ -250,9 +250,10 @@ nothing were missing. The caller cannot detect that from the response.
 or undeclared:
 
 - For the OpenAI provider it is resolved from the connection profile, the same
-  way streaming and reasoning already are. Built-in models take it from the
-  model table. A custom endpoint/model pair may declare it in
-  `CustomModelCapabilities`.
+  way streaming and reasoning already are. Built-in models report supported:
+  the library keeps no per-model vision list, and a text-only built-in model
+  is left to OpenAI's own error. A custom endpoint/model pair may declare it
+  in `CustomModelCapabilities`.
 - A custom pair that does not declare it is **undeclared**. Text requests are
   unaffected, so every existing configuration keeps working. Sending an image
   requires an explicit declaration. This follows the rule from ADR-0008 that
@@ -346,6 +347,12 @@ works are what the design intends, pending the live tests under Verification.
   - `CustomModelCapabilities` gains a field, which breaks code that builds it
     with a struct literal. `CustomModelCapabilities::new` keeps its three
     arguments.
+  - `Message::tool_result` takes `impl Into<ToolResultContent>` rather than
+    `impl Into<String>`. `String`, `&String` and `&str` callers keep
+    compiling; other `Into<String>` types need a conversion.
+  - `CompletionConfig` gains the tool-image policy field, which breaks code
+    that builds it with a complete struct literal. `CompletionConfig::new`
+    and `..Default::default()` keep working.
   - `max_history` may keep fewer messages than before, because a tool turn
     that straddles the limit is dropped whole rather than split. After a
     large parallel tool run that can be many messages fewer. When the newest tool turn alone is larger
@@ -393,8 +400,6 @@ works are what the design intends, pending the live tests under Verification.
   send them natively for some models, with the hoist as a fallback?
 - Do any backends reached through OpenRouter, Ollama or OpenAI-compatible
   hosts (ADR-0008) reject a user message directly after tool messages?
-- Which built-in OpenAI models lack vision? The model table needs an entry
-  per model, checked against current documentation.
 
 ---
 

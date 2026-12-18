@@ -230,6 +230,16 @@ mod tests {
         .unwrap()
     }
 
+    #[tokio::test]
+    async fn complete_stream_validates_image_content() {
+        // Port 9 (discard) is never contacted: validation fails first.
+        let provider = provider(
+            bedrock_config(BedrockModel::ClaudeSonnet4_6, None),
+            "http://127.0.0.1:9",
+        );
+        crate::provider::image_validation::assert_provider_rejects_misplaced_image(&provider).await;
+    }
+
     fn bedrock_config(model: BedrockModel, thinking_budget: Option<u32>) -> BedrockConfig {
         // The tested target uses the same ID as its cross-region profile.
         let inference_profile = Some(model.model_id().to_owned());
@@ -269,7 +279,9 @@ mod tests {
             capabilities: ProviderCapabilities {
                 streaming: true,
                 tools: true,
-                vision: true,
+                vision: crate::provider::VisionSupport::Unsupported,
+                image_urls: false,
+                tool_result_images: false,
                 extended_thinking: config.thinking.is_some(),
                 max_context_tokens: Some(200_000),
             },

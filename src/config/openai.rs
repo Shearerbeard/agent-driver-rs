@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::ConfigError;
+use crate::provider::VisionSupport;
 use crate::types::{MaxTokens, Temperature};
 
 use super::common::{ApiKey, env_parse_opt, env_parse_or_default};
@@ -189,8 +190,9 @@ pub struct OpenAiConfig {
 
 /// Explicit capability declaration for a custom endpoint/model pair.
 ///
-/// Custom models never inherit capabilities from their ID. All three
-/// flags must be supplied together; a partial declaration is rejected.
+/// Custom models never inherit capabilities from their ID. The three
+/// `supports_*` flags must be supplied together; a partial declaration is
+/// rejected. Vision is optional and stays undeclared unless set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub struct CustomModelCapabilities {
     /// Whether the model accepts a temperature parameter.
@@ -199,6 +201,12 @@ pub struct CustomModelCapabilities {
     pub supports_reasoning: bool,
     /// Whether the model supports streaming on the selected surface.
     pub supports_streaming: bool,
+    /// Whether the model accepts image input. Undeclared by default: text
+    /// requests work, and a user-message image is rejected until this is
+    /// declared. A host that cannot see images may otherwise drop them
+    /// without an error.
+    #[serde(default)]
+    pub vision: VisionSupport,
 }
 
 impl CustomModelCapabilities {
@@ -212,7 +220,19 @@ impl CustomModelCapabilities {
             supports_temperature,
             supports_reasoning,
             supports_streaming,
+            vision: VisionSupport::Undeclared,
         }
+    }
+
+    /// Declare whether the model accepts image input.
+    #[must_use]
+    pub const fn with_vision(mut self, supported: bool) -> Self {
+        self.vision = if supported {
+            VisionSupport::Supported
+        } else {
+            VisionSupport::Unsupported
+        };
+        self
     }
 }
 
@@ -453,6 +473,7 @@ struct ModelCapabilities {
     supports_temperature: bool,
     supports_reasoning: bool,
     supports_streaming: bool,
+    vision: VisionSupport,
 }
 
 impl OpenAiConnectionProfile {
@@ -561,6 +582,15 @@ impl OpenAiConnectionProfile {
         self.capabilities.supports_streaming
     }
 
+    /// Whether the selected model accepts image input.
+    #[allow(
+        dead_code,
+        reason = "read by the provider once its image mapping lands (ADR-0009)"
+    )]
+    pub const fn vision(&self) -> VisionSupport {
+        self.capabilities.vision
+    }
+
     /// Preferred Chat Completions reasoning output field.
     pub const fn chat_reasoning_output(&self) -> OpenAiChatReasoningOutput {
         self.chat_reasoning_output
@@ -589,6 +619,7 @@ impl OpenAiConnectionProfile {
                         supports_temperature: capabilities.supports_temperature,
                         supports_reasoning: capabilities.supports_reasoning,
                         supports_streaming: capabilities.supports_streaming,
+                        vision: capabilities.vision,
                     })
                 } else {
                     Err(ConfigError::InvalidValue {
@@ -638,6 +669,10 @@ impl OpenAiConnectionProfile {
             supports_temperature,
             supports_reasoning,
             supports_streaming,
+            // Not tracked per model: a text-only well-known model is left to
+            // the provider's own error. The declaration exists for custom
+            // endpoints, which may drop an image without one.
+            vision: VisionSupport::Supported,
         }
     }
 
@@ -793,20 +828,28 @@ fn resolve_model(result: Result<String, std::env::VarError>) -> Result<OpenAiMod
     }
 }
 
-/// Parse the three explicit custom capability env vars.
+/// Parse the explicit custom capability env vars.
 ///
-/// A custom model requires all three to be set; a known model must not
-/// have any of them set.
+/// A custom model requires the temperature, reasoning and streaming
+/// variables together and may add `OPENAI_CUSTOM_VISION`; a known model
+/// must not have any of them set.
 fn parse_custom_capabilities_from_env(
     model: &OpenAiModel,
 ) -> Result<Option<CustomModelCapabilities>, ConfigError> {
     let temperature = env_parse_strict_bool("OPENAI_CUSTOM_TEMPERATURE")?;
     let reasoning = env_parse_strict_bool("OPENAI_CUSTOM_REASONING")?;
     let streaming = env_parse_strict_bool("OPENAI_CUSTOM_STREAMING")?;
+    let vision = env_parse_strict_bool("OPENAI_CUSTOM_VISION")?;
 
     if let OpenAiModel::Custom(_) = model {
         match (temperature, reasoning, streaming) {
-            (Some(t), Some(r), Some(s)) => Ok(Some(CustomModelCapabilities::new(t, r, s))),
+            (Some(t), Some(r), Some(s)) => {
+                let capabilities = CustomModelCapabilities::new(t, r, s);
+                Ok(Some(match vision {
+                    Some(supported) => capabilities.with_vision(supported),
+                    None => capabilities,
+                }))
+            }
             (None, None, None) => Err(ConfigError::InvalidValue {
                 field: "OPENAI_CUSTOM_*".to_owned(),
                 reason: "custom model requires OPENAI_CUSTOM_TEMPERATURE, OPENAI_CUSTOM_REASONING, and OPENAI_CUSTOM_STREAMING".into(),
@@ -821,6 +864,7 @@ fn parse_custom_capabilities_from_env(
             ("OPENAI_CUSTOM_TEMPERATURE", temperature),
             ("OPENAI_CUSTOM_REASONING", reasoning),
             ("OPENAI_CUSTOM_STREAMING", streaming),
+            ("OPENAI_CUSTOM_VISION", vision),
         ] {
             if value.is_some() {
                 return Err(ConfigError::InvalidValue {
@@ -1194,6 +1238,50 @@ mod tests {
         assert!(!profile.supports_temperature());
         assert!(profile.supports_reasoning());
         assert!(profile.supports_streaming());
+    }
+
+    #[test]
+    fn profile_known_models_report_vision_supported() {
+        for model in [OpenAiModel::Gpt4o, OpenAiModel::Gpt5, OpenAiModel::O3Mini] {
+            let mut config = gpt4o_config();
+            config.api = OpenAiApi::Responses;
+            config.model = model.clone();
+            let profile = OpenAiConnectionProfile::new(&config).unwrap();
+            assert_eq!(profile.vision(), VisionSupport::Supported, "{model:?}");
+        }
+    }
+
+    #[test]
+    fn profile_custom_vision_is_undeclared_until_declared() {
+        let capabilities = CustomModelCapabilities::new(true, false, true);
+        for (capabilities, expected) in [
+            (capabilities, VisionSupport::Undeclared),
+            (capabilities.with_vision(true), VisionSupport::Supported),
+            (capabilities.with_vision(false), VisionSupport::Unsupported),
+        ] {
+            let profile = OpenAiConnectionProfile::new(&custom_config(capabilities)).unwrap();
+            assert_eq!(profile.vision(), expected);
+        }
+    }
+
+    #[test]
+    fn custom_capabilities_without_vision_field_still_deserialize() {
+        let capabilities: CustomModelCapabilities = serde_json::from_value(serde_json::json!({
+            "supports_temperature": true,
+            "supports_reasoning": false,
+            "supports_streaming": true
+        }))
+        .unwrap();
+        assert_eq!(capabilities.vision, VisionSupport::Undeclared);
+
+        let declared: CustomModelCapabilities = serde_json::from_value(serde_json::json!({
+            "supports_temperature": true,
+            "supports_reasoning": false,
+            "supports_streaming": true,
+            "vision": "supported"
+        }))
+        .unwrap();
+        assert_eq!(declared, capabilities.with_vision(true));
     }
 
     #[test]

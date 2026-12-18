@@ -381,7 +381,8 @@ impl CollectedResponse {
                 | ContentBlock::EncryptedReasoning { .. }
                 | ContentBlock::OpenRouterReasoningDetails { .. }
                 | ContentBlock::ToolUse { .. }
-                | ContentBlock::ToolResult { .. } => None,
+                | ContentBlock::ToolResult { .. }
+                | ContentBlock::Image { .. } => None,
             })
             .collect::<Vec<_>>()
             .join("")
@@ -402,7 +403,8 @@ impl CollectedResponse {
                 | ContentBlock::EncryptedReasoning { .. }
                 | ContentBlock::OpenRouterReasoningDetails { .. }
                 | ContentBlock::ToolUse { .. }
-                | ContentBlock::ToolResult { .. } => None,
+                | ContentBlock::ToolResult { .. }
+                | ContentBlock::Image { .. } => None,
             })
             .collect::<Vec<_>>()
             .join("")
@@ -422,7 +424,8 @@ impl CollectedResponse {
                 | ContentBlock::OpaqueReasoning { .. }
                 | ContentBlock::EncryptedReasoning { .. }
                 | ContentBlock::OpenRouterReasoningDetails { .. }
-                | ContentBlock::ToolResult { .. } => None,
+                | ContentBlock::ToolResult { .. }
+                | ContentBlock::Image { .. } => None,
             })
             .collect()
     }
@@ -469,7 +472,8 @@ impl CollectedResponse {
                 | ContentBlock::EncryptedReasoning { .. }
                 | ContentBlock::OpenRouterReasoningDetails { .. }
                 | ContentBlock::ToolUse { .. }
-                | ContentBlock::ToolResult { .. } => new_content.push(block),
+                | ContentBlock::ToolResult { .. }
+                | ContentBlock::Image { .. } => new_content.push(block),
             }
         }
 

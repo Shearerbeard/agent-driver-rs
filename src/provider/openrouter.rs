@@ -42,7 +42,10 @@ impl OpenRouterProvider {
             capabilities: ProviderCapabilities {
                 streaming: true,
                 tools: true,
-                vision: true,
+                // Image mapping is not wired for this provider yet (ADR-0009).
+                vision: crate::provider::VisionSupport::Unsupported,
+                image_urls: false,
+                tool_result_images: false,
                 extended_thinking: false,
                 max_context_tokens: None, // Varies by model
             },
@@ -172,9 +175,7 @@ impl OpenRouterProvider {
                     ..
                 } = block
                 {
-                    let content_str = match content {
-                        crate::types::ToolResultContent::Text(s) => s.clone(),
-                    };
+                    let content_str = content.summary().into_owned();
                     return Some(serde_json::json!({
                         "role": "tool",
                         "tool_call_id": tool_use_id.as_str(),
@@ -211,7 +212,8 @@ impl OpenRouterProvider {
                     ContentBlock::EncryptedReasoning { .. }
                     | ContentBlock::RedactedThinking { .. }
                     | ContentBlock::OpaqueReasoning { .. }
-                    | ContentBlock::ToolResult { .. } => {}
+                    | ContentBlock::ToolResult { .. }
+                    | ContentBlock::Image { .. } => {}
                 }
             }
 
@@ -252,7 +254,8 @@ impl OpenRouterProvider {
                 | ContentBlock::EncryptedReasoning { .. }
                 | ContentBlock::OpenRouterReasoningDetails { .. }
                 | ContentBlock::ToolUse { .. }
-                | ContentBlock::ToolResult { .. } => None,
+                | ContentBlock::ToolResult { .. }
+                | ContentBlock::Image { .. } => None,
             })
             .collect::<Vec<_>>()
             .join("");
@@ -303,6 +306,11 @@ impl Provider for OpenRouterProvider {
         ctx: ProviderContext,
     ) -> Pin<Box<dyn Future<Output = Result<StreamHandle, ProviderError>> + Send + '_>> {
         Box::pin(async move {
+            crate::provider::validate_image_content(
+                &self.info,
+                &request.messages,
+                request.config.tool_image_policy,
+            )?;
             let body = self.build_request_body(&request);
             let headers = self.build_headers()?;
 
@@ -1305,6 +1313,14 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn complete_stream_validates_image_content() {
+        crate::provider::image_validation::assert_provider_rejects_misplaced_image(
+            &fixture_provider(),
+        )
+        .await;
+    }
+
     fn fixture_provider() -> OpenRouterProvider {
         OpenRouterProvider::new(OpenRouterConfig {
             api_key: ApiKey::new("offline-fixture").unwrap(),
@@ -1587,6 +1603,7 @@ mod tests {
             max_tokens: config.max_tokens,
             temperature: config.temperature,
             stop_sequences: vec![],
+            ..super::super::CompletionConfig::default()
         };
         let provider = OpenRouterProvider::new(config).unwrap();
         let tool = crate::tool::ToolDefinition::simple(

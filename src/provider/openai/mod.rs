@@ -119,7 +119,10 @@ impl OpenAiProvider {
             capabilities: ProviderCapabilities {
                 streaming: profile.supports_streaming(),
                 tools: true,
-                vision: true,
+                // Image mapping is not wired for this provider yet (ADR-0009).
+                vision: crate::provider::VisionSupport::Unsupported,
+                image_urls: false,
+                tool_result_images: false,
                 extended_thinking: profile.supports_reasoning(),
                 max_context_tokens: Some(128_000),
             },
@@ -164,6 +167,14 @@ impl Provider for OpenAiProvider {
         request: CompletionRequest,
         ctx: ProviderContext,
     ) -> Pin<Box<dyn Future<Output = Result<StreamHandle, ProviderError>> + Send + '_>> {
+        // Checked once here so both API surfaces reject the same requests.
+        if let Err(error) = crate::provider::validate_image_content(
+            &self.info,
+            &request.messages,
+            request.config.tool_image_policy,
+        ) {
+            return Box::pin(async move { Err(error) });
+        }
         match self.profile.api() {
             crate::config::OpenAiApi::ChatCompletions => self.complete_stream_chat(request, ctx),
             crate::config::OpenAiApi::Responses => self.complete_stream_responses(request, ctx),
@@ -253,6 +264,15 @@ mod tests {
 
     fn user_request(model: &str) -> CompletionRequest {
         CompletionRequest::new(ModelId::new(model).unwrap(), vec![Message::user("hi")])
+    }
+
+    #[tokio::test]
+    async fn complete_stream_validates_image_content_on_both_surfaces() {
+        for api in [OpenAiApi::ChatCompletions, OpenAiApi::Responses] {
+            let provider = OpenAiProvider::new(base_config(OpenAiModel::Gpt4o, api)).unwrap();
+            crate::provider::image_validation::assert_provider_rejects_misplaced_image(&provider)
+                .await;
+        }
     }
 
     #[test]

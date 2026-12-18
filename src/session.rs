@@ -812,6 +812,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn image_request_to_a_model_without_vision_is_rejected_before_sending() {
+        use crate::types::{ImageMediaType, ImageSource};
+
+        let session = mock_session(vec![mock_text_response("reply")])
+            .build()
+            .await
+            .unwrap();
+        let source = ImageSource::from_bytes(ImageMediaType::Png, b"png").unwrap();
+        session
+            .add_message(Message::new(Role::User, vec![ContentBlock::image(source)]))
+            .await;
+
+        let error = session.continue_streaming().await.err().unwrap();
+        assert!(
+            matches!(
+                error,
+                SessionError::Provider(crate::error::ProviderError::UnsupportedContent { .. })
+            ),
+            "{error:?}"
+        );
+
+        // The queued response was not consumed by the rejected request.
+        session.clear_messages().await;
+        assert_eq!(session.send("hi").await.unwrap().text(), "reply");
+    }
+
+    #[tokio::test]
     async fn execute_tool_adds_result_to_history() {
         let session = mock_session(vec![]).build().await.unwrap();
 

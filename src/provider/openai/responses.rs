@@ -274,7 +274,8 @@ fn build_input_items(request: &CompletionRequest) -> Vec<InputItem> {
                         | ContentBlock::RedactedThinking { .. }
                         | ContentBlock::OpaqueReasoning { .. }
                         | ContentBlock::OpenRouterReasoningDetails { .. }
-                        | ContentBlock::ToolResult { .. } => {}
+                        | ContentBlock::ToolResult { .. }
+                        | ContentBlock::Image { .. } => {}
                     }
                 }
                 flush_text(&mut items, &mut text);
@@ -287,9 +288,7 @@ fn build_input_items(request: &CompletionRequest) -> Vec<InputItem> {
                         ..
                     } = block
                     {
-                        let output = match content {
-                            crate::types::ToolResultContent::Text(s) => s.clone(),
-                        };
+                        let output = content.summary().into_owned();
                         items.push(InputItem::Item(Item::FunctionCallOutput(
                             FunctionCallOutputItemParam {
                                 call_id: tool_use_id.as_str().to_owned(),
@@ -1252,6 +1251,7 @@ mod tests {
                 format!("tool:{}:{}:{input}", id.as_str(), name.as_str())
             }
             ContentBlock::ToolResult { .. } => "tool_result".to_owned(),
+            ContentBlock::Image { source } => format!("image:{source}"),
         }
     }
 

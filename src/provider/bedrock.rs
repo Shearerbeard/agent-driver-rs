@@ -62,7 +62,10 @@ impl BedrockProvider {
             capabilities: ProviderCapabilities {
                 streaming: true,
                 tools: true,
-                vision: true,
+                // Image mapping is not wired for this provider yet (ADR-0009).
+                vision: crate::provider::VisionSupport::Unsupported,
+                image_urls: false,
+                tool_result_images: false,
                 extended_thinking: config.thinking.is_some(),
                 max_context_tokens: Some(200_000),
             },
@@ -281,6 +284,7 @@ fn convert_messages(
                 ContentBlock::EncryptedReasoning { .. } => continue,
                 // OpenRouter structured details have no Bedrock wire form.
                 ContentBlock::OpenRouterReasoningDetails { .. } => continue,
+                ContentBlock::Image { .. } => continue,
                 ContentBlock::ToolUse { id, name, input } => {
                     content_blocks.push(BedrockContentBlock::ToolUse(
                         ToolUseBlock::builder()
@@ -308,9 +312,7 @@ fn convert_messages(
                     content,
                     is_error,
                 } => {
-                    let content_str = match content {
-                        crate::types::ToolResultContent::Text(s) => s.clone(),
-                    };
+                    let content_str = content.summary().into_owned();
                     content_blocks.push(BedrockContentBlock::ToolResult(
                         ToolResultBlock::builder()
                             .tool_use_id(tool_use_id.as_str())
@@ -401,6 +403,12 @@ impl Provider for BedrockProvider {
         ctx: ProviderContext,
     ) -> Pin<Box<dyn Future<Output = Result<StreamHandle, ProviderError>> + Send + '_>> {
         Box::pin(async move {
+            crate::provider::validate_image_content(
+                &self.info,
+                &request.messages,
+                request.config.tool_image_policy,
+            )?;
+
             // ── Resolve model ID ────────────────────────────────────────
             let model_id = self
                 .config

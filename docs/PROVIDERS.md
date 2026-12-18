@@ -18,8 +18,76 @@ known gotchas.
 | Temperature | 0.0-1.0 | 0.0-2.0 (not on reasoning models) | 0.0-1.0 | Varies by model | 0.0-2.0 |
 | Parallel tool calls | Yes | Yes | Yes | Yes | Yes |
 | Extended thinking | Yes (`budget_tokens`) | o1/o3/GPT-5 reasoning (`reasoning_effort`) | Via Claude models | Depends on underlying model | No |
+| Image input | Base64, URL | Base64, URL | Base64 | Base64, URL | Base64 |
+| Tool-result images | In the tool result | Responses: in the tool result. Chat: by policy | In the tool result | By policy | By policy |
 | Feature flag | `anthropic` | `openai` | `bedrock` | `openrouter` | `ollama` |
 | Extra deps | None | `async-openai` | `aws-sdk-bedrockruntime`, `aws-config`, `aws-smithy-types` | None | `ollama-rs` |
+
+## Image Input
+
+A user message can carry images, and a tool or MCP server can return them.
+ADR-0009 has the full design. An image is an `ImageSource`: base64 data in
+PNG, JPEG, GIF or WebP, or an `http`/`https` URL. The library never fetches a
+URL, so Bedrock and Ollama, which have no URL form, reject URL images.
+
+```rust
+use agent_driver::{ContentBlock, ImageMediaType, ImageSource, Message, Role};
+
+let image = ImageSource::from_bytes(ImageMediaType::Png, &std::fs::read("chart.png")?)?;
+let message = Message::new(
+    Role::User,
+    vec![ContentBlock::text("What does this chart show?"), ContentBlock::image(image)],
+);
+let reply = session.send_message(message).await?;
+```
+
+`AgentLoop::run_message` and `Session::send_message_streaming` take the same
+message. A tool returns images with `ToolResult::blocks`.
+
+**Tool-result images can arrive with user authority.** OpenAI Chat,
+OpenRouter and Ollama have text-only tool messages. On those three,
+`CompletionConfig::tool_image_policy` decides what happens to an image a tool
+returns:
+
+| Policy | Effect | Use when |
+|---|---|---|
+| `Hoist` (default) | The image is attached in an extra user message placed after the tool results, labeled as tool output. | Tools are trusted. |
+| `Marker` | The image is replaced by a text description. The model never sees it. | Tools are untrusted and images are optional. |
+| `Error` | The image is refused. See below. | An unseen image should be loud. |
+
+Three details:
+
+- `Error` depends on who ran the tool. When a session or agent loop runs it,
+  the call is recorded as a failed tool call and the image is dropped, so the
+  session stays usable. A history you build yourself is rejected with
+  `ProviderError::UnsupportedContent` when it is sent.
+- `Error` also applies on any provider, including Anthropic, Bedrock and
+  OpenAI Responses, when the model's vision support is not declared.
+- `Hoist` acts as `Marker` for a model whose vision support is not declared,
+  because the model could not read the hoisted image.
+
+With `Hoist`, a model reads the image as part of a user turn. A screenshot of
+a web page can contain text that reads as instructions, and the label is not a
+security boundary. Choose `Marker` or `Error` for tools that return content
+you do not control.
+
+Which requests are rejected before sending, with
+`ProviderError::UnsupportedContent`:
+
+- An image in a user message for a model whose vision support is unsupported
+  or undeclared. Only a custom OpenAI model can be undeclared; set
+  `OPENAI_CUSTOM_VISION` or `CustomModelCapabilities::with_vision`.
+- A URL image on Bedrock or Ollama.
+- An image block placed directly in an assistant, system or tool message.
+- A tool-result image in a caller-built history under the `Error` policy,
+  when the provider or model cannot take it.
+- A tool-result image that would be hoisted but sits outside a tool-role
+  message.
+
+Bedrock, OpenRouter and Ollama are assumed to have a vision model. If the
+model is text-only, the provider may ignore the image or return its own error.
+Images stay in history and are resent every turn, so they count against the
+context window on each request.
 
 ## Per-Provider Configuration
 

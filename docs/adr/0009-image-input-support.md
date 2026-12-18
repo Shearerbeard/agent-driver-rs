@@ -346,8 +346,11 @@ works are what the design intends, pending the live tests under Verification.
   - `CustomModelCapabilities` gains a field, which breaks code that builds it
     with a struct literal. `CustomModelCapabilities::new` keeps its three
     arguments.
-  - `max_history` may keep slightly fewer messages than before, because it
-    no longer splits a tool turn.
+  - `max_history` may keep fewer messages than before, because a tool turn
+    that straddles the limit is dropped whole rather than split. After a
+    large parallel tool run that can be many messages fewer. When the newest tool turn alone is larger
+    than the limit, that turn is kept whole and the history exceeds the
+    limit until the turn ends.
 - **Hoisted tool output arrives with user-role authority.** This is the
   default on three providers. The preamble is labeling only. Callers must
   know to change the policy for untrusted tools, so `docs/PROVIDERS.md` has to

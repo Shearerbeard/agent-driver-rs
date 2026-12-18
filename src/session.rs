@@ -34,7 +34,12 @@ pub struct SessionConfig {
     pub model: ModelId,
     /// Default completion configuration
     pub completion_config: CompletionConfig,
-    /// Maximum messages to retain in history (None = unlimited)
+    /// Maximum messages to retain in history (None = unlimited).
+    ///
+    /// An assistant tool call and its results are trimmed together. A tool
+    /// turn that straddles the limit is dropped whole, so the history can hold
+    /// fewer messages than this (far fewer after a large parallel tool run).
+    /// It holds more while the newest tool turn alone is larger than the limit.
     pub max_history_messages: Option<usize>,
     /// Timeout for provider requests
     pub request_timeout: Option<std::time::Duration>,
@@ -164,12 +169,9 @@ impl Session {
         let mut msgs = self.messages.write().await;
         msgs.push(message);
 
-        // Trim if configured — use drain to avoid O(n^2) repeated remove(0)
         if let Some(max) = self.config.max_history_messages {
-            if msgs.len() > max {
-                let excess = msgs.len() - max;
-                msgs.drain(..excess);
-            }
+            let cut = history_trim_point(&msgs, max);
+            msgs.drain(..cut);
         }
     }
 
@@ -375,6 +377,33 @@ impl std::fmt::Debug for Session {
     }
 }
 
+/// Number of leading messages to drop so the history fits `max` messages.
+///
+/// An assistant tool-call message and the tool results that answer it are one
+/// unit: the kept history never starts with a tool result whose call was
+/// dropped. The cut therefore moves past any tool results at the boundary,
+/// which can keep fewer than `max` messages. When everything after the
+/// boundary is tool results of the newest tool call, that whole turn is kept
+/// instead, which can keep more than `max`.
+fn history_trim_point(msgs: &[Message], max: usize) -> usize {
+    let Some(excess) = msgs.len().checked_sub(max).filter(|&n| n > 0) else {
+        return 0;
+    };
+    let kept_tool_results = msgs[excess..]
+        .iter()
+        .take_while(|m| m.role == Role::Tool)
+        .count();
+    let cut = excess + kept_tool_results;
+    if cut < msgs.len() {
+        return cut;
+    }
+    // Only results of the newest turn remain: keep the turn from its call on.
+    match msgs[..excess].iter().rposition(|m| m.role != Role::Tool) {
+        Some(call) if !msgs[call].tool_uses().is_empty() => call,
+        _ => excess,
+    }
+}
+
 /// Builder for creating sessions
 pub struct SessionBuilder {
     provider: Option<Arc<dyn Provider>>,
@@ -468,7 +497,10 @@ impl SessionBuilder {
         self
     }
 
-    /// Set the maximum message history size
+    /// Set the maximum message history size.
+    ///
+    /// See [`SessionConfig::max_history_messages`] for how tool turns are kept
+    /// whole.
     #[must_use]
     pub fn max_history(mut self, max: usize) -> Self {
         self.max_history_messages = Some(max);
@@ -634,6 +666,149 @@ mod tests {
         assert_eq!(msgs[0].text(), "m2");
         assert_eq!(msgs[1].role, Role::Assistant);
         assert_eq!(msgs[1].text(), "r2");
+    }
+
+    fn tool_call(ids: &[&str]) -> Message {
+        let blocks = ids
+            .iter()
+            .map(|id| ContentBlock::ToolUse {
+                id: ToolCallId::new(*id),
+                name: ToolName::new("echo").unwrap(),
+                input: serde_json::json!({}),
+            })
+            .collect();
+        Message::new(Role::Assistant, blocks)
+    }
+
+    fn tool_result(id: &str) -> Message {
+        Message::tool_result(ToolCallId::new(id), "ok", false)
+    }
+
+    async fn roles_after(max: usize, messages: Vec<Message>) -> Vec<Role> {
+        let session = mock_session(vec![]).max_history(max).build().await.unwrap();
+        for message in messages {
+            session.add_message(message).await;
+        }
+        session.messages().await.iter().map(|m| m.role).collect()
+    }
+
+    #[tokio::test]
+    async fn trimming_drops_results_with_their_tool_call() {
+        // Plain trimming to 3 would keep [tool, assistant, user].
+        let roles = roles_after(
+            3,
+            vec![
+                Message::user("q1"),
+                tool_call(&["a"]),
+                tool_result("a"),
+                Message::assistant("done"),
+                Message::user("q2"),
+            ],
+        )
+        .await;
+        assert_eq!(roles, vec![Role::Assistant, Role::User]);
+    }
+
+    #[tokio::test]
+    async fn trimming_does_not_split_parallel_results() {
+        // Plain trimming to 3 would keep the second result without the first.
+        let roles = roles_after(
+            3,
+            vec![
+                tool_call(&["a", "b"]),
+                tool_result("a"),
+                tool_result("b"),
+                Message::assistant("done"),
+                Message::user("q2"),
+            ],
+        )
+        .await;
+        assert_eq!(roles, vec![Role::Assistant, Role::User]);
+    }
+
+    #[tokio::test]
+    async fn trimming_keeps_newest_tool_turn_larger_than_limit() {
+        let roles = roles_after(
+            2,
+            vec![
+                Message::user("q1"),
+                tool_call(&["a", "b"]),
+                tool_result("a"),
+                tool_result("b"),
+            ],
+        )
+        .await;
+        assert_eq!(roles, vec![Role::Assistant, Role::Tool, Role::Tool]);
+    }
+
+    #[tokio::test]
+    async fn trimming_drops_whole_turn_when_user_message_follows() {
+        let roles = roles_after(
+            3,
+            vec![
+                tool_call(&["a", "b"]),
+                tool_result("a"),
+                tool_result("b"),
+                Message::user("q2"),
+            ],
+        )
+        .await;
+        assert_eq!(roles, vec![Role::User]);
+    }
+
+    #[tokio::test]
+    async fn trimming_keeps_only_newest_of_consecutive_tool_turns() {
+        let roles = roles_after(
+            3,
+            vec![
+                Message::user("q1"),
+                tool_call(&["a"]),
+                tool_result("a"),
+                tool_call(&["b"]),
+                tool_result("b"),
+            ],
+        )
+        .await;
+        assert_eq!(roles, vec![Role::Assistant, Role::Tool]);
+    }
+
+    #[tokio::test]
+    async fn trimming_orphan_results_falls_back_to_plain_cut() {
+        let roles = roles_after(
+            1,
+            vec![Message::user("q1"), tool_result("a"), tool_result("b")],
+        )
+        .await;
+        assert_eq!(roles, vec![Role::Tool]);
+    }
+
+    #[tokio::test]
+    async fn trimming_with_zero_limit_keeps_only_an_open_tool_turn() {
+        let open_turn = vec![tool_call(&["a"]), tool_result("a")];
+        assert_eq!(
+            roles_after(0, open_turn.clone()).await,
+            vec![Role::Assistant, Role::Tool]
+        );
+
+        let mut closed_turn = open_turn;
+        closed_turn.push(Message::assistant("done"));
+        assert_eq!(roles_after(0, closed_turn).await, Vec::<Role>::new());
+    }
+
+    #[tokio::test]
+    async fn trimming_keeps_whole_tool_turn_that_fits() {
+        let roles = roles_after(
+            3,
+            vec![
+                Message::user("q1"),
+                Message::assistant("r1"),
+                tool_call(&["a"]),
+                tool_result("a"),
+                Message::assistant("done"),
+            ],
+        )
+        .await;
+        assert_eq!(roles, vec![Role::Assistant, Role::Tool, Role::Assistant]);
     }
 
     #[tokio::test]

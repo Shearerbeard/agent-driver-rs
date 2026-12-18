@@ -6,6 +6,10 @@ commit history.
 
 ## [Unreleased]
 
+- Fixed `max_history` trimming splitting a tool turn. An assistant tool call
+  and its results are now dropped or kept together. A turn that straddles
+  the limit is dropped whole, so the history can hold fewer messages than the
+  limit, and it holds more while the newest tool turn alone is larger than it.
 - Added opt-in Chat assistant-history plaintext reasoning replay through
   `OpenAiConfig::chat_reasoning_replay` /
   `OPENAI_CHAT_REASONING_REPLAY`. `reasoning` targets OpenRouter;

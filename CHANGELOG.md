@@ -18,10 +18,22 @@ commit history.
   validated before sending and fail with `ProviderError::UnsupportedContent`.
   A custom OpenAI model must declare vision with `OPENAI_CUSTOM_VISION` or
   `CustomModelCapabilities::with_vision` before it is sent a user image.
+  A turn can start from a full message with `Session::send_message`,
+  `Session::send_message_streaming` and `AgentLoop::run_message`. The message
+  must have the user role and is checked before it is stored, so a rejected
+  image leaves history unchanged. A tool returns images with
+  `ToolResult::blocks`, and MCP image content is kept in order; an MCP image
+  with an unsupported type or invalid base64 becomes a text note. Error tool
+  results stay text-only. A tool image the request would reject (any image
+  under `ToolImagePolicy::Error` on a provider that cannot take it, or a URL
+  image on Bedrock or Ollama) is recorded as a failed tool call and is not
+  stored. Observers and `ToolFormat::serialize_result` get a
+  text summary with each image reduced to a description.
   Breaking: `ProviderCapabilities.vision` is a `VisionSupport`,
-  `CompletionConfig` and `CustomModelCapabilities` each gain a field, and
-  `Message::tool_result` takes `impl Into<ToolResultContent>`. Tools and MCP
-  servers cannot return images yet.
+  `CompletionConfig` and `CustomModelCapabilities` each gain a field,
+  `Message::tool_result` takes `impl Into<ToolResultContent>`,
+  `ToolResult::Success.content` is a `ToolResultContent`, and
+  `ToolResult::content()` is replaced by `summary()` and `into_content()`.
 - Fixed `max_history` trimming splitting a tool turn. An assistant tool call
   and its results are now dropped or kept together. A turn that straddles
   the limit is dropped whole, so the history can hold fewer messages than the

@@ -33,7 +33,7 @@ use std::time::Duration;
 use thiserror::Error;
 
 use crate::provider::ProviderKind;
-use crate::types::ToolName;
+use crate::types::{Role, ToolName};
 
 /// Why authentication failed — enables programmatic retry/reporting decisions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -357,6 +357,10 @@ pub enum SessionError {
     Stream(#[from] StreamError),
     #[error("MCP error: {0}")]
     Mcp(#[from] McpToolError),
+    /// A turn was started with a message that does not have the user role.
+    /// The message was not added to history.
+    #[error("a turn must start with a user message, got a {role} message")]
+    NotUserMessage { role: Role },
 }
 
 /// Agent loop errors

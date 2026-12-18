@@ -27,6 +27,17 @@ pub enum Role {
     Tool,
 }
 
+impl std::fmt::Display for Role {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::System => "system",
+            Self::User => "user",
+            Self::Assistant => "assistant",
+            Self::Tool => "tool",
+        })
+    }
+}
+
 /// Validated tool name
 ///
 /// Tool names must be non-empty, at most [`MAX_LEN`](ToolName::MAX_LEN) characters,

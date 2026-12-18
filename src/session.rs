@@ -13,7 +13,9 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::error::{ConfigError, SessionError, ToolError};
-use crate::provider::{CompletionConfig, CompletionRequest, Provider, ProviderContext};
+use crate::provider::{
+    CompletionConfig, CompletionRequest, Provider, ProviderContext, validate_image_content,
+};
 use crate::streaming::{CollectedResponse, StreamHandle};
 use crate::tool::{DynTool, ToolContext, ToolDefinition, ToolInput, ToolRegistry, ToolResult};
 use crate::types::{
@@ -198,8 +200,36 @@ impl Session {
         &self,
         msg: impl Into<String>,
     ) -> Result<StreamHandle, SessionError> {
-        let user_msg = Message::user(msg);
-        self.add_message(user_msg).await;
+        self.send_message_streaming(Message::user(msg)).await
+    }
+
+    /// Send a full user message, for example one with images, and get a
+    /// streaming response.
+    ///
+    /// Like [`send_streaming`](Self::send_streaming), this stores the message
+    /// but not the assistant reply.
+    ///
+    /// The message is checked before it is stored, and a message that fails
+    /// is not added to history. A message without the user role fails with
+    /// [`SessionError::NotUserMessage`]. A message with an image this provider
+    /// and model cannot take fails with
+    /// [`ProviderError::UnsupportedContent`](crate::error::ProviderError::UnsupportedContent).
+    /// Any later failure, such as the provider rejecting the request, leaves
+    /// the message in history, as [`send_streaming`](Self::send_streaming) does.
+    #[must_use = "ignoring this result can silently drop session errors"]
+    pub async fn send_message_streaming(
+        &self,
+        message: Message,
+    ) -> Result<StreamHandle, SessionError> {
+        if message.role != Role::User {
+            return Err(SessionError::NotUserMessage { role: message.role });
+        }
+        validate_image_content(
+            self.provider.info(),
+            std::slice::from_ref(&message),
+            self.config.completion_config.tool_image_policy,
+        )?;
+        self.add_message(message).await;
         self.start_completion_stream().await
     }
 
@@ -262,7 +292,19 @@ impl Session {
     /// Send a message and collect the full response
     #[must_use = "ignoring this result can silently drop session errors"]
     pub async fn send(&self, msg: impl Into<String>) -> Result<CollectedResponse, SessionError> {
-        let handle = self.send_streaming(msg).await?;
+        self.send_message(Message::user(msg)).await
+    }
+
+    /// Send a full user message, for example one with images, and collect the
+    /// full response.
+    ///
+    /// Like [`send`](Self::send), this stores both the message and the
+    /// assistant reply. See
+    /// [`send_message_streaming`](Self::send_message_streaming) for the checks
+    /// made before the message is stored.
+    #[must_use = "ignoring this result can silently drop session errors"]
+    pub async fn send_message(&self, message: Message) -> Result<CollectedResponse, SessionError> {
+        let handle = self.send_message_streaming(message).await?;
         let response = handle.collect().await?;
 
         // Add assistant response to history
@@ -304,16 +346,47 @@ impl Session {
         let result = tool
             .execute(&input, &ToolContext::new(self.cancellation.child_token()))
             .await?;
+        let result = self.storable_tool_result(result);
 
-        // Add tool result to history
-        let content = match &result {
-            ToolResult::Success { content, .. } => content.clone(),
-            ToolResult::Error { message, .. } => message.clone(),
-        };
-        self.add_message(Message::tool_result(id, content, result.is_error()))
-            .await;
+        // Add tool result to history, images included
+        self.add_message(Message::tool_result(
+            id,
+            result.clone().into_content(),
+            result.is_error(),
+        ))
+        .await;
 
         Ok(result)
+    }
+
+    /// Turn a tool result this session cannot send into an error result.
+    ///
+    /// A tool-result image can be one the request validator rejects: any
+    /// image under [`ToolImagePolicy::Error`](crate::provider::ToolImagePolicy::Error)
+    /// on a provider that cannot take it, or a URL image on a provider with no
+    /// URL form. Storing it would make every later request fail, so the
+    /// result is replaced here by an error result that describes it. Other
+    /// results pass through.
+    pub(crate) fn storable_tool_result(&self, result: ToolResult) -> ToolResult {
+        let ToolResult::Success { content } = &result else {
+            return result;
+        };
+        if !content.has_images() {
+            return result;
+        }
+        let candidate = Message::tool_result(ToolCallId::new("candidate"), content.clone(), false);
+        match validate_image_content(
+            self.provider.info(),
+            std::slice::from_ref(&candidate),
+            self.config.completion_config.tool_image_policy,
+        ) {
+            Ok(()) => result,
+            Err(_) => ToolResult::error(format!(
+                "The tool returned an image that this provider and model cannot take in a \
+                 tool result. The image was dropped. Tool output: {}",
+                content.summary()
+            )),
+        }
     }
 
     /// Process tool calls from a response
@@ -838,6 +911,318 @@ mod tests {
         assert_eq!(session.send("hi").await.unwrap().text(), "reply");
     }
 
+    /// A mock that accepts images, shared so the test can read its requests.
+    fn vision_mock(responses: Vec<Vec<crate::streaming::StreamEvent>>) -> Arc<MockProvider> {
+        let mock = MockProvider::new(responses);
+        let mut capabilities = mock.capabilities();
+        capabilities.vision = crate::provider::VisionSupport::Supported;
+        capabilities.tool_result_images = true;
+        Arc::new(mock.with_capabilities(capabilities))
+    }
+
+    fn image_message() -> Message {
+        use crate::types::{ImageMediaType, ImageSource};
+
+        let source = ImageSource::from_bytes(ImageMediaType::Png, b"png").unwrap();
+        Message::new(
+            Role::User,
+            vec![
+                ContentBlock::text("what is this?"),
+                ContentBlock::image(source),
+            ],
+        )
+    }
+
+    #[tokio::test]
+    async fn send_message_stores_the_image_message_and_the_reply() {
+        let mock = vision_mock(vec![mock_text_response("a cat")]);
+        let session = SessionBuilder::new()
+            .provider(Arc::clone(&mock) as Arc<dyn Provider>)
+            .model(model())
+            .build()
+            .await
+            .unwrap();
+
+        let response = session.send_message(image_message()).await.unwrap();
+        assert_eq!(response.text(), "a cat");
+
+        let history = session.messages().await;
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0], image_message());
+        assert_eq!(history[1].role, Role::Assistant);
+
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].messages, vec![image_message()]);
+    }
+
+    #[tokio::test]
+    async fn send_message_streaming_stores_only_the_user_message() {
+        let mock = vision_mock(vec![mock_text_response("a cat")]);
+        let session = SessionBuilder::new()
+            .provider(mock as Arc<dyn Provider>)
+            .model(model())
+            .build()
+            .await
+            .unwrap();
+
+        let handle = session
+            .send_message_streaming(image_message())
+            .await
+            .unwrap();
+        handle.collect().await.unwrap();
+
+        assert_eq!(session.messages().await, vec![image_message()]);
+    }
+
+    #[tokio::test]
+    async fn rejected_image_message_is_not_stored() {
+        let mock = Arc::new(MockProvider::new(vec![mock_text_response("reply")]));
+        let session = SessionBuilder::new()
+            .provider(Arc::clone(&mock) as Arc<dyn Provider>)
+            .model(model())
+            .build()
+            .await
+            .unwrap();
+        session.add_message(Message::user("earlier")).await;
+
+        let error = session.send_message(image_message()).await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                SessionError::Provider(crate::error::ProviderError::UnsupportedContent { .. })
+            ),
+            "{error:?}"
+        );
+        assert_eq!(session.messages().await, vec![Message::user("earlier")]);
+        assert!(mock.requests().is_empty(), "nothing should be sent");
+
+        // The session still works for a text turn.
+        assert_eq!(session.send("hi").await.unwrap().text(), "reply");
+    }
+
+    #[tokio::test]
+    async fn send_message_rejects_a_non_user_message_without_storing_it() {
+        let session = mock_session(vec![]).build().await.unwrap();
+
+        for message in [
+            Message::assistant("I am the model"),
+            Message::new(Role::System, vec![ContentBlock::text("rules")]),
+            Message::tool_result(ToolCallId::new("call_1"), "out", false),
+        ] {
+            let expected = message.role;
+            let error = session.send_message_streaming(message).await.err().unwrap();
+            assert!(
+                matches!(error, SessionError::NotUserMessage { role } if role == expected),
+                "{error:?}"
+            );
+        }
+        assert!(session.messages().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn execute_tool_stores_image_blocks_in_history() {
+        use crate::types::{ImageMediaType, ImageSource, ToolResultBlock, ToolResultContent};
+
+        let session = mock_session(vec![]).build().await.unwrap();
+        let definition = ToolDefinition::new(
+            ToolName::new("screenshot").unwrap(),
+            "Takes a screenshot",
+            ToolSchema::empty(),
+        );
+        let blocks = vec![
+            ToolResultBlock::Text {
+                text: "the page".to_owned(),
+            },
+            ToolResultBlock::Image {
+                source: ImageSource::from_bytes(ImageMediaType::Png, b"png").unwrap(),
+            },
+        ];
+        let returned = blocks.clone();
+        let tool: crate::tool::DynTool = Arc::new(FnTool::new(definition, move |_input, _ctx| {
+            let blocks = returned.clone();
+            async move { Ok(ToolResult::blocks(blocks)) }.boxed()
+        }));
+        session.register_tool(tool).await;
+
+        let result = session
+            .execute_tool(
+                ToolCallId::new("call_1"),
+                &ToolName::new("screenshot").unwrap(),
+                ToolInput::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.summary(), "the page\n[image: image/png, 3 bytes]");
+
+        let history = session.messages().await;
+        let [
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            },
+        ] = history[0].content.as_slice()
+        else {
+            panic!("expected one tool result, got {:?}", history[0].content);
+        };
+        assert!(!is_error);
+        assert_eq!(content, &ToolResultContent::Blocks(blocks));
+    }
+
+    #[tokio::test]
+    async fn send_message_checks_against_the_session_tool_image_policy() {
+        use crate::provider::ToolImagePolicy;
+        use crate::types::{ImageMediaType, ImageSource, ToolResultBlock};
+
+        // The mock has no vision, so only the Error policy rejects a
+        // tool-result image; the default policy would send a marker.
+        let session = mock_session(vec![])
+            .completion_config(
+                CompletionConfig::default().with_tool_image_policy(ToolImagePolicy::Error),
+            )
+            .build()
+            .await
+            .unwrap();
+        let source = ImageSource::from_bytes(ImageMediaType::Png, b"png").unwrap();
+        let message = Message::new(
+            Role::User,
+            vec![ContentBlock::ToolResult {
+                tool_use_id: ToolCallId::new("call_1"),
+                content: vec![ToolResultBlock::Image { source }].into(),
+                is_error: false,
+            }],
+        );
+
+        let error = session.send_message_streaming(message).await.err().unwrap();
+        assert!(
+            matches!(
+                error,
+                SessionError::Provider(crate::error::ProviderError::UnsupportedContent { .. })
+            ),
+            "{error:?}"
+        );
+        assert!(session.messages().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tool_image_under_the_error_policy_is_stored_as_a_text_error() {
+        use crate::provider::ToolImagePolicy;
+        use crate::types::{ImageMediaType, ImageSource, ToolResultBlock, ToolResultContent};
+
+        let session = mock_session(vec![mock_text_response("ok")])
+            .completion_config(
+                CompletionConfig::default().with_tool_image_policy(ToolImagePolicy::Error),
+            )
+            .build()
+            .await
+            .unwrap();
+        let definition = ToolDefinition::new(
+            ToolName::new("screenshot").unwrap(),
+            "Takes a screenshot",
+            ToolSchema::empty(),
+        );
+        let tool: crate::tool::DynTool = Arc::new(FnTool::new(definition, |_input, _ctx| {
+            async {
+                Ok(ToolResult::blocks(vec![
+                    ToolResultBlock::Text {
+                        text: "the page".to_owned(),
+                    },
+                    ToolResultBlock::Image {
+                        source: ImageSource::from_bytes(ImageMediaType::Png, b"png").unwrap(),
+                    },
+                ]))
+            }
+            .boxed()
+        }));
+        session.register_tool(tool).await;
+
+        let result = session
+            .execute_tool(
+                ToolCallId::new("call_1"),
+                &ToolName::new("screenshot").unwrap(),
+                ToolInput::default(),
+            )
+            .await
+            .unwrap();
+        assert!(result.is_error());
+        assert!(
+            result
+                .summary()
+                .ends_with("the page\n[image: image/png, 3 bytes]")
+        );
+
+        let history = session.messages().await;
+        let [
+            ContentBlock::ToolResult {
+                content: ToolResultContent::Text(_),
+                is_error: true,
+                ..
+            },
+        ] = history[0].content.as_slice()
+        else {
+            panic!("expected a text error result, got {:?}", history[0].content);
+        };
+
+        // History holds no image, so the next request is accepted.
+        assert_eq!(
+            session
+                .continue_streaming()
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap()
+                .text(),
+            "ok"
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_url_image_on_a_provider_without_urls_is_stored_as_a_text_error() {
+        use crate::types::{ImageSource, ToolResultBlock};
+
+        // Vision and native tool images, but no URL form: as on Bedrock.
+        let mock = MockProvider::new(vec![mock_text_response("ok")]);
+        let mut capabilities = mock.capabilities();
+        capabilities.vision = crate::provider::VisionSupport::Supported;
+        capabilities.tool_result_images = true;
+        let session = SessionBuilder::new()
+            .with_provider(mock.with_capabilities(capabilities))
+            .model(model())
+            .build()
+            .await
+            .unwrap();
+        let definition = ToolDefinition::new(
+            ToolName::new("chart").unwrap(),
+            "Draws a chart",
+            ToolSchema::empty(),
+        );
+        let tool: crate::tool::DynTool = Arc::new(FnTool::new(definition, |_input, _ctx| {
+            async {
+                Ok(ToolResult::blocks(vec![ToolResultBlock::Image {
+                    source: ImageSource::url("https://example.com/a.png?sig=SECRET").unwrap(),
+                }]))
+            }
+            .boxed()
+        }));
+        session.register_tool(tool).await;
+
+        let result = session
+            .execute_tool(
+                ToolCallId::new("call_1"),
+                &ToolName::new("chart").unwrap(),
+                ToolInput::default(),
+            )
+            .await
+            .unwrap();
+        assert!(result.is_error());
+        assert!(result.summary().ends_with("[image: image at example.com]"));
+
+        let history = session.messages().await;
+        assert!(!format!("{history:?}").contains("SECRET"));
+        let reply = session.continue_streaming().await.unwrap();
+        assert_eq!(reply.collect().await.unwrap().text(), "ok");
+    }
+
     #[tokio::test]
     async fn execute_tool_adds_result_to_history() {
         let session = mock_session(vec![]).build().await.unwrap();
@@ -861,7 +1246,7 @@ mod tests {
             .await
             .unwrap();
         assert!(result.is_success());
-        assert_eq!(result.content(), "echoed!");
+        assert_eq!(result.summary(), "echoed!");
 
         let msgs = session.messages().await;
         assert_eq!(msgs.len(), 1);

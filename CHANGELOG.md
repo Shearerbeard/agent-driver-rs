@@ -6,9 +6,16 @@ commit history.
 
 ## [Unreleased]
 
+- Changed the default Anthropic model to `claude-sonnet-5-5`. The previous
+  default, `claude-sonnet-4-5-20250929`, was retired on 2026-11-30 and every
+  request with it failed. Added the current models to
+  `WellKnownAnthropicModel` and to `list_models`; the retired ids still parse.
 - Fixed HTTP error responses from Anthropic and OpenRouter losing their body.
   The error now includes the provider's message, not just the status.
   The body is read up to a cap, and URLs in it are cut down to their host.
+- Anthropic configuration now rejects a thinking token budget on a known
+  model that does not take one, and `max_context_tokens` follows the model.
+  `AnthropicProvider::new` now runs that validation.
 - Added image input (ADR-0009). A user message can hold
   `ContentBlock::Image`, and a tool result can hold images through
   `ToolResultContent::Blocks`. An `ImageSource` is validated base64 data or

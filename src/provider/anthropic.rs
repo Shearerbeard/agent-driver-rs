@@ -46,6 +46,12 @@ pub struct AnthropicProvider {
 impl AnthropicProvider {
     /// Create a new Anthropic provider
     pub fn new(config: AnthropicConfig) -> Result<Self, ProviderError> {
+        config
+            .validate()
+            .map_err(|e| ProviderError::InvalidRequest {
+                provider: super::ProviderKind::Anthropic,
+                message: e.to_string(),
+            })?;
         let client = reqwest::Client::new();
 
         let info = ProviderInfo {
@@ -59,7 +65,7 @@ impl AnthropicProvider {
                 image_urls: true,
                 tool_result_images: true,
                 extended_thinking: config.thinking.is_some(),
-                max_context_tokens: Some(200_000),
+                max_context_tokens: config.model.context_window(),
             },
         };
 
@@ -338,23 +344,16 @@ impl Provider for AnthropicProvider {
         )]
         Box::pin(async move {
             // All model IDs below are hardcoded valid strings
+            let model = |id: &str, name: &str| ModelInfo {
+                id: ModelId::new(id).expect("hardcoded valid model ID"),
+                name: name.to_owned(),
+                context_window: Some(1_000_000),
+            };
             Ok(vec![
-                ModelInfo {
-                    id: ModelId::new("claude-opus-4-20250514").expect("hardcoded valid model ID"),
-                    name: "Claude Opus 4".to_owned(),
-                    context_window: Some(200_000),
-                },
-                ModelInfo {
-                    id: ModelId::new("claude-sonnet-4-20250514").expect("hardcoded valid model ID"),
-                    name: "Claude Sonnet 4".to_owned(),
-                    context_window: Some(200_000),
-                },
-                ModelInfo {
-                    id: ModelId::new("claude-3-5-haiku-20241022")
-                        .expect("hardcoded valid model ID"),
-                    name: "Claude 3.5 Haiku".to_owned(),
-                    context_window: Some(200_000),
-                },
+                model("claude-fable-5-2", "Claude Fable 5.2"),
+                model("claude-opus-5-5", "Claude Opus 5.5"),
+                model("claude-sonnet-5-5", "Claude Sonnet 5.5"),
+                model("claude-haiku-5-5", "Claude Haiku 5.5"),
             ])
         })
     }

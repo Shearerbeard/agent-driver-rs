@@ -174,6 +174,11 @@ results that contain images:
 - **Marker.** Each image is replaced with a text marker. The model never sees
   it.
 - **Error.** The request is rejected with `ProviderError::UnsupportedContent`.
+  A session or agent loop that runs the tool itself does not store the image
+  under this policy. It records the call as a failed tool call whose text
+  says an image was dropped. Storing the image would make every later
+  request on that session fail. A tool-returned URL image on a provider with
+  no URL form is handled the same way under every policy.
 
 Hoisting places tool output in the user role, where a model gives it more
 authority than a tool result. A screenshot of a web page can contain text that

@@ -121,6 +121,12 @@ pub enum ToolImagePolicy {
     Marker,
     /// Reject the request with
     /// [`ProviderError::UnsupportedContent`].
+    ///
+    /// That applies to a history the caller built. When a session or agent
+    /// loop runs the tool itself, an image the request would reject is never
+    /// stored: the tool call is recorded as a failed call whose text says an
+    /// image was dropped, so the session stays usable. The same happens,
+    /// under any policy, to a URL image on a provider that takes no URLs.
     Error,
 }
 

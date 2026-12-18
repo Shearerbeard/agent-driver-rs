@@ -10,10 +10,12 @@
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value as JsonValue};
+use std::borrow::Cow;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::ToolError;
+use crate::types::{ToolResultBlock, ToolResultContent};
 
 use super::definition::ToolDefinition;
 
@@ -139,25 +141,35 @@ impl Default for ToolInput {
 
 /// Result of tool execution -- either success with content or an error message.
 ///
-/// If you need to return structured data, serialize it to a string and pass it
-/// to [`ToolResult::text`]. The library does not currently carry a separate
-/// structured payload on the wire.
+/// A successful result is text ([`ToolResult::text`]) or an ordered list of
+/// text and image blocks ([`ToolResult::blocks`]). To return other structured
+/// data, serialize it to a string. An error result is text only.
 ///
 /// # Example
 ///
 /// ```
 /// use agent_driver::tool::ToolResult;
+/// use agent_driver::{ImageMediaType, ImageSource, ToolResultBlock};
 ///
 /// let ok = ToolResult::text("File contents here");
 /// assert!(ok.is_success());
 ///
+/// let screenshot = ToolResult::blocks(vec![
+///     ToolResultBlock::Text { text: "Login page".into() },
+///     ToolResultBlock::Image {
+///         source: ImageSource::from_bytes(ImageMediaType::Png, b"png bytes")?,
+///     },
+/// ]);
+/// assert_eq!(screenshot.summary(), "Login page\n[image: image/png, 9 bytes]");
+///
 /// let err = ToolResult::error("File not found");
 /// assert!(err.is_error());
+/// # Ok::<(), agent_driver::ImageSourceError>(())
 /// ```
 #[derive(Debug, Clone)]
 pub enum ToolResult {
     /// Successful execution
-    Success { content: String },
+    Success { content: ToolResultContent },
     /// Execution failed
     Error {
         message: String,
@@ -168,7 +180,19 @@ pub enum ToolResult {
 impl ToolResult {
     /// Create a success result with text content
     pub fn text(s: impl Into<String>) -> Self {
-        Self::Success { content: s.into() }
+        Self::Success {
+            content: ToolResultContent::Text(s.into()),
+        }
+    }
+
+    /// Create a success result from text and image blocks, kept in order.
+    ///
+    /// Whether the model sees the images depends on the provider and on
+    /// [`ToolImagePolicy`](crate::provider::ToolImagePolicy).
+    pub fn blocks(blocks: Vec<ToolResultBlock>) -> Self {
+        Self::Success {
+            content: ToolResultContent::Blocks(blocks),
+        }
     }
 
     /// Create an error result
@@ -199,12 +223,25 @@ impl ToolResult {
         matches!(self, Self::Success { .. })
     }
 
-    /// Get the content (text or error message)
+    /// The result as text: the content or the error message, with each image
+    /// reduced to a description such as `[image: image/png, 1024 bytes]`.
+    ///
+    /// Safe to log. Read images from [`ToolResult::Success`] itself.
     #[must_use]
-    pub fn content(&self) -> &str {
+    pub fn summary(&self) -> Cow<'_, str> {
         match self {
-            Self::Success { content, .. } => content,
-            Self::Error { message, .. } => message,
+            Self::Success { content } => content.summary(),
+            Self::Error { message, .. } => Cow::Borrowed(message),
+        }
+    }
+
+    /// The content to store in history as a tool result: the success content
+    /// with its images, or the error message as text.
+    #[must_use]
+    pub fn into_content(self) -> ToolResultContent {
+        match self {
+            Self::Success { content } => content,
+            Self::Error { message, .. } => ToolResultContent::Text(message),
         }
     }
 }
@@ -331,7 +368,7 @@ mod tests {
         let result = ToolResult::text("Success!");
         assert!(result.is_success());
         assert!(!result.is_error());
-        assert_eq!(result.content(), "Success!");
+        assert_eq!(result.summary(), "Success!");
     }
 
     #[test]
@@ -339,7 +376,35 @@ mod tests {
         let result = ToolResult::error("Something went wrong");
         assert!(result.is_error());
         assert!(!result.is_success());
-        assert_eq!(result.content(), "Something went wrong");
+        assert_eq!(result.summary(), "Something went wrong");
+    }
+
+    #[test]
+    fn tool_result_blocks_keep_images_and_summarize_without_data() {
+        use crate::types::{ImageMediaType, ImageSource};
+
+        let source = ImageSource::from_bytes(ImageMediaType::Png, b"secret-pixels").unwrap();
+        let blocks = vec![
+            ToolResultBlock::Text {
+                text: "before".to_owned(),
+            },
+            ToolResultBlock::Image { source },
+        ];
+        let result = ToolResult::blocks(blocks.clone());
+
+        assert!(result.is_success());
+        assert_eq!(result.summary(), "before\n[image: image/png, 13 bytes]");
+        assert_eq!(
+            result.into_content(),
+            ToolResultContent::Blocks(blocks),
+            "history content keeps the image"
+        );
+    }
+
+    #[test]
+    fn tool_result_error_content_is_its_message() {
+        let content = ToolResult::error_with_code("boom", "E1").into_content();
+        assert_eq!(content, ToolResultContent::Text("boom".to_owned()));
     }
 
     #[tokio::test]
@@ -363,6 +428,6 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(result.content(), "Hello from tool!");
+        assert_eq!(result.summary(), "Hello from tool!");
     }
 }

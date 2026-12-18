@@ -72,12 +72,15 @@ impl ToolFormat {
         }
     }
 
-    /// Serialize a tool result for the provider API
+    /// Serialize a tool result for the provider API.
+    ///
+    /// The output is text only. An image in the result appears as a short
+    /// description, never as image data.
     pub fn serialize_result(&self, id: &ToolCallId, result: &ToolResult) -> JsonValue {
-        let (content, is_error) = match result {
-            ToolResult::Success { content, .. } => (content.clone(), false),
-            ToolResult::Error { message, .. } => (message.clone(), true),
-        };
+        // Text only: images are reduced to a description. Images reach a
+        // provider through the message history, not through this function.
+        let content = result.summary();
+        let is_error = result.is_error();
 
         match self {
             Self::Claude => serde_json::json!({
@@ -167,5 +170,27 @@ mod tests {
         assert_eq!(json["role"], "tool");
         assert_eq!(json["tool_call_id"], "call_abc");
         assert_eq!(json["content"], "Success!");
+    }
+
+    #[test]
+    fn serialize_result_describes_an_image_instead_of_sending_it() {
+        use crate::types::{ImageSource, ToolResultBlock};
+
+        let url = "https://user:pw@example.com/a.png?sig=SECRET";
+        let result = ToolResult::blocks(vec![
+            ToolResultBlock::Text {
+                text: "chart".to_owned(),
+            },
+            ToolResultBlock::Image {
+                source: ImageSource::url(url).unwrap(),
+            },
+        ]);
+        let id = ToolCallId::new("call_1");
+
+        for format in [ToolFormat::Claude, ToolFormat::OpenAi { strict: false }] {
+            let json = format.serialize_result(&id, &result);
+            assert_eq!(json["content"], "chart\n[image: image at example.com]");
+            assert!(!json.to_string().contains("SECRET"));
+        }
     }
 }

@@ -77,15 +77,16 @@ Which requests are rejected before sending, with
 - An image in a user message for a model whose vision support is unsupported
   or undeclared. Only a custom OpenAI model can be undeclared; set
   `OPENAI_CUSTOM_VISION` or `CustomModelCapabilities::with_vision`.
-- A URL image on Bedrock or Ollama.
+- A URL image on Bedrock or Ollama. A tool-result image that is only sent as
+  a marker is the exception.
 - An image block placed directly in an assistant, system or tool message.
 - A tool-result image in a caller-built history under the `Error` policy,
   when the provider or model cannot take it.
-- A tool-result image that would be hoisted but sits outside a tool-role
+- A tool-result image that sits outside a tool-role
   message.
 
-Bedrock, OpenRouter and Ollama are assumed to have a vision model. If the
-model is text-only, the provider may ignore the image or return its own error.
+Anthropic, Bedrock, OpenRouter, Ollama and the built-in OpenAI models are
+assumed to take images. If the model is text-only, the provider may ignore the image or return its own error.
 Images stay in history and are resent every turn, so they count against the
 context window on each request.
 

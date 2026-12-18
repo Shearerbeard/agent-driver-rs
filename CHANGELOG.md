@@ -13,6 +13,8 @@ commit history.
 - Fixed HTTP error responses from Anthropic and OpenRouter losing their body.
   The error now includes the provider's message, not just the status.
   The body is read up to a cap, and URLs in it are cut down to their host.
+- Fixed Anthropic reporting 0 input tokens in the final usage of a
+  streamed response, and a `null` usage count ending the stream as an error.
 - Anthropic configuration now rejects a thinking token budget on a known
   model that does not take one, and `max_context_tokens` follows the model.
   `AnthropicProvider::new` now runs that validation.

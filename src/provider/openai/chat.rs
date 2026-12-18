@@ -13,7 +13,7 @@ use crate::error::{ProviderError, StreamError, StreamErrorKind};
 use crate::provider::ordered_runs::OrderedRuns;
 use crate::provider::{CompletionRequest, ProviderContext, ProviderKind};
 use crate::streaming::{CompletionMetadata, StopReason, StreamEvent, StreamHandle, TokenUsage};
-use crate::types::{ContentBlock, Message, ModelId, Role, ToolName, ToolResultContent};
+use crate::types::{ContentBlock, Message, ModelId, Role, ToolName};
 use async_openai::types::chat::{
     ChatCompletionMessageToolCall, ChatCompletionMessageToolCalls,
     ChatCompletionRequestAssistantMessageArgs, ChatCompletionRequestMessage,
@@ -99,7 +99,8 @@ fn joined_visible_text(content: &[ContentBlock], separator: &str) -> String {
             | ContentBlock::OpaqueReasoning { .. }
             | ContentBlock::EncryptedReasoning { .. }
             | ContentBlock::ToolUse { .. }
-            | ContentBlock::ToolResult { .. } => None,
+            | ContentBlock::ToolResult { .. }
+            | ContentBlock::Image { .. } => None,
         })
         .collect::<Vec<_>>()
         .join(separator)
@@ -124,7 +125,8 @@ fn plaintext_reasoning(content: &[ContentBlock]) -> String {
             | ContentBlock::OpaqueReasoning { .. }
             | ContentBlock::EncryptedReasoning { .. }
             | ContentBlock::ToolUse { .. }
-            | ContentBlock::ToolResult { .. } => {}
+            | ContentBlock::ToolResult { .. }
+            | ContentBlock::Image { .. } => {}
         }
     }
     reasoning
@@ -148,7 +150,8 @@ fn tool_calls_json(content: &[ContentBlock]) -> Vec<JsonValue> {
             | ContentBlock::RedactedThinking { .. }
             | ContentBlock::OpaqueReasoning { .. }
             | ContentBlock::EncryptedReasoning { .. }
-            | ContentBlock::ToolResult { .. } => None,
+            | ContentBlock::ToolResult { .. }
+            | ContentBlock::Image { .. } => None,
         })
         .collect()
 }
@@ -187,7 +190,8 @@ impl OpenAiProvider {
                             | ContentBlock::OpaqueReasoning { .. }
                             | ContentBlock::EncryptedReasoning { .. }
                             | ContentBlock::ToolUse { .. }
-                            | ContentBlock::ToolResult { .. } => None,
+                            | ContentBlock::ToolResult { .. }
+                            | ContentBlock::Image { .. } => None,
                         })
                         .collect::<Vec<_>>()
                         .join("\n");
@@ -219,7 +223,8 @@ impl OpenAiProvider {
                             | ContentBlock::OpaqueReasoning { .. }
                             | ContentBlock::EncryptedReasoning { .. }
                             | ContentBlock::ToolUse { .. }
-                            | ContentBlock::ToolResult { .. } => None,
+                            | ContentBlock::ToolResult { .. }
+                            | ContentBlock::Image { .. } => None,
                         })
                         .collect::<Vec<_>>()
                         .join("\n");
@@ -238,7 +243,8 @@ impl OpenAiProvider {
                             | ContentBlock::RedactedThinking { .. }
                             | ContentBlock::OpaqueReasoning { .. }
                             | ContentBlock::EncryptedReasoning { .. }
-                            | ContentBlock::ToolResult { .. } => None,
+                            | ContentBlock::ToolResult { .. }
+                            | ContentBlock::Image { .. } => None,
                         })
                         .collect();
 
@@ -293,9 +299,7 @@ impl OpenAiProvider {
                             ..
                         } = block
                         {
-                            let content_str = match content {
-                                crate::types::ToolResultContent::Text(s) => s.clone(),
-                            };
+                            let content_str = content.summary().into_owned();
                             openai_messages.push(
                                 ChatCompletionRequestToolMessageArgs::default()
                                     .tool_call_id(tool_use_id.as_str())
@@ -412,9 +416,7 @@ impl OpenAiProvider {
                             ..
                         } = block
                         {
-                            let content_str = match content {
-                                ToolResultContent::Text(s) => s.clone(),
-                            };
+                            let content_str = content.summary().into_owned();
                             messages.push(json!({
                                 "role": "tool",
                                 "tool_call_id": tool_use_id.as_str(),

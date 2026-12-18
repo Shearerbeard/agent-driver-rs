@@ -63,6 +63,8 @@ OPENAI_CHAT_REASONING_REPLAY=none  # optional outbound history: none | reasoning
 # OPENAI_CUSTOM_TEMPERATURE=true
 # OPENAI_CUSTOM_REASONING=false
 # OPENAI_CUSTOM_STREAMING=true
+# Optional for custom models; image input is rejected until it is declared:
+# OPENAI_CUSTOM_VISION=true
 ```
 
 **Model variants:**
@@ -102,6 +104,9 @@ OPENAI_CHAT_REASONING_REPLAY=none  # optional outbound history: none | reasoning
   `OPENAI_CUSTOM_TEMPERATURE`, `OPENAI_CUSTOM_REASONING`, and
   `OPENAI_CUSTOM_STREAMING` (each `true` or `false`) for any model that is
   not a well-known ID; capability is never inferred from the model name.
+  `OPENAI_CUSTOM_VISION` (or `CustomModelCapabilities::with_vision`) is
+  optional. Until it is set, a custom model's vision support is undeclared
+  and a user-message image is rejected before the request is sent.
   The model configured on the provider must match the session's request model.
   Custom Chat endpoints cannot request reasoning effort until their request
   dialect is supported. A compatible base URL must include its API prefix,

@@ -65,7 +65,10 @@ impl OllamaProvider {
             capabilities: ProviderCapabilities {
                 streaming: true,
                 tools: true,
-                vision: false,
+                // Image mapping is not wired for this provider yet (ADR-0009).
+                vision: crate::provider::VisionSupport::Unsupported,
+                image_urls: false,
+                tool_result_images: false,
                 extended_thinking: config.think.unwrap_or(false),
                 max_context_tokens: Some(config.num_ctx.get()),
             },
@@ -170,7 +173,8 @@ fn extract_text(content: &[ContentBlock]) -> String {
             | ContentBlock::OpaqueReasoning { .. }
             | ContentBlock::EncryptedReasoning { .. }
             | ContentBlock::ToolUse { .. }
-            | ContentBlock::ToolResult { .. } => {}
+            | ContentBlock::ToolResult { .. }
+            | ContentBlock::Image { .. } => {}
         }
     }
     result
@@ -181,14 +185,10 @@ fn extract_tool_result_text(content: &[ContentBlock]) -> String {
     let mut result = String::new();
     for block in content {
         if let ContentBlock::ToolResult { content, .. } = block {
-            match content {
-                crate::types::ToolResultContent::Text(s) => {
-                    if !result.is_empty() {
-                        result.push('\n');
-                    }
-                    result.push_str(s);
-                }
+            if !result.is_empty() {
+                result.push('\n');
             }
+            result.push_str(&content.summary());
         }
     }
     result
@@ -229,6 +229,12 @@ impl Provider for OllamaProvider {
         ctx: ProviderContext,
     ) -> Pin<Box<dyn Future<Output = Result<StreamHandle, ProviderError>> + Send + '_>> {
         Box::pin(async move {
+            crate::provider::validate_image_content(
+                &self.info,
+                &request.messages,
+                request.config.tool_image_policy,
+            )?;
+
             let model = self.config.model.as_str().to_owned();
 
             // Convert messages
@@ -928,6 +934,14 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(config_no_think.think, None);
+    }
+
+    #[tokio::test]
+    async fn complete_stream_validates_image_content() {
+        crate::provider::image_validation::assert_provider_rejects_misplaced_image(
+            &make_test_provider(),
+        )
+        .await;
     }
 
     // --- Helper ---

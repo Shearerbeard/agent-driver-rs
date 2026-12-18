@@ -12,6 +12,7 @@ dependencies = [
  "aws-config",
  "aws-sdk-bedrockruntime",
  "aws-smithy-types",
+ "base64",
  "clap",
  "dotenvy",
  "futures",

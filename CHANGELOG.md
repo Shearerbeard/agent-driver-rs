@@ -6,6 +6,15 @@ commit history.
 
 ## [Unreleased]
 
+- Added the types for image input (ADR-0009): `ImageSource` (validated
+  base64 data or an `http`/`https` URL), `ContentBlock::Image`,
+  `ToolResultContent::Blocks`, `ToolImagePolicy`, `VisionSupport` and
+  `ProviderError::UnsupportedContent`. Every built-in provider now validates
+  image content before sending. No provider maps images yet, so image
+  requests are rejected. Breaking: `ProviderCapabilities.vision` is a
+  `VisionSupport`, and `CompletionConfig` and `CustomModelCapabilities` each
+  gain a field. Custom OpenAI models can declare vision with
+  `OPENAI_CUSTOM_VISION` or `CustomModelCapabilities::with_vision`.
 - Fixed `max_history` trimming splitting a tool turn. An assistant tool call
   and its results are now dropped or kept together. A turn that straddles
   the limit is dropped whole, so the history can hold fewer messages than the

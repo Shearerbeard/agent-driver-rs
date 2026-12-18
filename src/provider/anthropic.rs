@@ -51,7 +51,10 @@ impl AnthropicProvider {
             capabilities: ProviderCapabilities {
                 streaming: true,
                 tools: true,
-                vision: true,
+                // Image mapping is not wired for this provider yet (ADR-0009).
+                vision: crate::provider::VisionSupport::Unsupported,
+                image_urls: false,
+                tool_result_images: false,
                 extended_thinking: config.thinking.is_some(),
                 max_context_tokens: Some(200_000),
             },
@@ -185,14 +188,13 @@ impl AnthropicProvider {
                 ContentBlock::EncryptedReasoning { .. } => None,
                 // Opaque Bedrock bytes have no Anthropic wire form.
                 ContentBlock::OpaqueReasoning { .. } => None,
+                ContentBlock::Image { .. } => None,
                 ContentBlock::ToolResult {
                     tool_use_id,
                     content,
                     is_error,
                 } => {
-                    let content_str = match content {
-                        crate::types::ToolResultContent::Text(s) => s.clone(),
-                    };
+                    let content_str = content.summary().into_owned();
                     Some(serde_json::json!({
                         "type": "tool_result",
                         "tool_use_id": tool_use_id.as_str(),
@@ -250,6 +252,11 @@ impl Provider for AnthropicProvider {
         ctx: ProviderContext,
     ) -> Pin<Box<dyn Future<Output = Result<StreamHandle, ProviderError>> + Send + '_>> {
         Box::pin(async move {
+            crate::provider::validate_image_content(
+                &self.info,
+                &request.messages,
+                request.config.tool_image_policy,
+            )?;
             let body = self.build_request_body(&request);
             let headers = self.build_headers()?;
 
@@ -593,6 +600,18 @@ struct ErrorData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn complete_stream_validates_image_content() {
+        let config: AnthropicConfig = serde_json::from_value(serde_json::json!({
+            "api_key": "offline-fixture",
+            "model": "claude-sonnet-4",
+            "max_tokens": 100
+        }))
+        .unwrap();
+        let provider = AnthropicProvider::new(config).unwrap();
+        crate::provider::image_validation::assert_provider_rejects_misplaced_image(&provider).await;
+    }
 
     #[test]
     fn parse_message_start() {

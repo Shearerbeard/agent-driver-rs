@@ -49,7 +49,9 @@ impl MockProvider {
                 capabilities: ProviderCapabilities {
                     streaming: true,
                     tools: true,
-                    vision: false,
+                    vision: crate::provider::VisionSupport::Unsupported,
+                    image_urls: false,
+                    tool_result_images: false,
                     extended_thinking: false,
                     max_context_tokens: Some(200_000),
                 },
@@ -65,9 +67,18 @@ impl Provider for MockProvider {
 
     fn complete_stream(
         &self,
-        _request: CompletionRequest,
+        request: CompletionRequest,
         ctx: ProviderContext,
     ) -> Pin<Box<dyn Future<Output = Result<StreamHandle, ProviderError>> + Send + '_>> {
+        // Checked before a queued response is taken, as a real provider
+        // rejects before any network call.
+        if let Err(error) = crate::provider::validate_image_content(
+            &self.info,
+            &request.messages,
+            request.config.tool_image_policy,
+        ) {
+            return Box::pin(async move { Err(error) });
+        }
         let events = self
             .responses
             .lock()

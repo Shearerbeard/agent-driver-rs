@@ -312,6 +312,7 @@ async fn create_provider(
                 max_tokens: cfg.max_tokens,
                 temperature: cfg.temperature,
                 stop_sequences: vec![],
+                ..CompletionConfig::default()
             };
             let provider = agent_driver::provider::AnthropicProvider::new(cfg)?;
             Ok((Arc::new(provider), model_id, completion_config))
@@ -323,6 +324,7 @@ async fn create_provider(
                 max_tokens: cfg.max_tokens,
                 temperature: cfg.temperature,
                 stop_sequences: vec![],
+                ..CompletionConfig::default()
             };
             let provider = agent_driver::provider::OpenAiProvider::new(cfg)?;
             Ok((Arc::new(provider), model_id, completion_config))
@@ -334,6 +336,7 @@ async fn create_provider(
                 max_tokens: cfg.max_tokens,
                 temperature: cfg.temperature,
                 stop_sequences: vec![],
+                ..CompletionConfig::default()
             };
             let provider = agent_driver::provider::BedrockProvider::new(cfg).await?;
             Ok((Arc::new(provider), model_id, completion_config))
@@ -345,6 +348,7 @@ async fn create_provider(
                 max_tokens: cfg.max_tokens,
                 temperature: cfg.temperature,
                 stop_sequences: vec![],
+                ..CompletionConfig::default()
             };
             let provider = agent_driver::provider::OpenRouterProvider::new(cfg)?;
             Ok((Arc::new(provider), model_id, completion_config))
@@ -356,6 +360,7 @@ async fn create_provider(
                 max_tokens: cfg.max_tokens.unwrap_or_default(),
                 temperature: cfg.temperature,
                 stop_sequences: vec![],
+                ..CompletionConfig::default()
             };
             let provider = agent_driver::provider::OllamaProvider::new(cfg)?;
             Ok((Arc::new(provider), model_id, completion_config))

@@ -14,10 +14,10 @@ known gotchas.
 | Tool format | `input_schema` | `parameters` | `inputSchema` (Converse API) | `parameters` (OpenAI compat) | `parameters` (OpenAI compat) |
 | Tool serializer | `ToolFormat::Claude` | `ToolFormat::OpenAi` | `ToolFormat::Claude` | `ToolFormat::OpenAi` | `ToolFormat::OpenAi` |
 | Tool stop signal | `stop_reason: "tool_use"` | `finish_reason: "tool_calls"` | `stopReason: "tool_use"` | `finish_reason: "tool_calls"` | `done_reason: "stop"` |
-| Model naming | `claude-sonnet-4-20250514` | `gpt-4o` | Inference profile ARN | `provider/model` (must contain `/`) | `llama3.2:3b` |
+| Model naming | `claude-sonnet-5-5` | `gpt-4o` | Inference profile ARN | `provider/model` (must contain `/`) | `llama3.2:3b` |
 | Temperature | 0.0-1.0 | 0.0-2.0 (not on reasoning models) | 0.0-1.0 | Varies by model | 0.0-2.0 |
 | Parallel tool calls | Yes | Yes | Yes | Yes | Yes |
-| Extended thinking | Yes (`budget_tokens`) | o1/o3/GPT-5 reasoning (`reasoning_effort`) | Via Claude models | Depends on underlying model | No |
+| Extended thinking | Retired models only (`budget_tokens`) | o1/o3/GPT-5 reasoning (`reasoning_effort`) | Via Claude models | Depends on underlying model | No |
 | Image input | Base64, URL | Base64, URL | Base64 | Base64, URL | Base64 |
 | Tool-result images | In the tool result | Responses: in the tool result. Chat: by policy | In the tool result | By policy | By policy |
 | Feature flag | `anthropic` | `openai` | `bedrock` | `openrouter` | `ollama` |
@@ -95,21 +95,29 @@ context window on each request.
 
 ```bash
 ANTHROPIC_API_KEY=sk-ant-...
-ANTHROPIC_MODEL=claude-sonnet-4-20250514
+ANTHROPIC_MODEL=claude-sonnet-5-5
 ANTHROPIC_MAX_TOKENS=4096
 ANTHROPIC_TEMPERATURE=0.7          # optional, 0.0-1.0
 ANTHROPIC_THINKING_BUDGET=4096     # optional, minimum 1024, must be < max_tokens
 ```
 
 **Model variants:**
-- `claude-opus-4-20250514`
-- `claude-sonnet-4-20250514` (default)
-- `claude-3-5-haiku-20241022`
+- `claude-fable-5-2`
+- `claude-opus-5-5`
+- `claude-sonnet-5-5` (default)
+- `claude-haiku-5-5`
 - Any custom string
 
+The older dated ids (`claude-opus-4-20250514`, `claude-sonnet-4-20250514`,
+`claude-sonnet-4-5-20250929`, `claude-3-5-haiku-20241022`) are still accepted
+by the config but have been retired on the Claude API, which answers them with
+a 404.
+
 **Extended thinking:** Set `ANTHROPIC_THINKING_BUDGET` to enable. Must be at
-least 1024 tokens and strictly less than `ANTHROPIC_MAX_TOKENS`. Supported on
-Claude Opus 4 and Claude Sonnet 4 models.
+least 1024 tokens and strictly less than `ANTHROPIC_MAX_TOKENS`. This sends a
+token budget, which only the retired Claude 4 models accepted. The current
+models think adaptively and reject a budget, so leave it unset for them;
+adaptive thinking is tracked in ADR-0002.
 
 **Gotchas:** None specific.
 

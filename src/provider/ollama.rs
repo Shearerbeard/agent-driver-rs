@@ -365,24 +365,15 @@ impl Provider for OllamaProvider {
                 StreamState::new(model.clone()),
                 |item, state| match item {
                     Ok(response) => parse_ollama_response(response, state),
-                    Err(()) => vec![Err(StreamError::ConnectionLost {
-                        kind: StreamErrorKind::TransportError,
-                        message: "Stream error".to_owned(),
-                    })],
-                },
-                |state| {
-                    if !state.completed {
-                        Some(Ok(StreamEvent::Completed {
-                            metadata: CompletionMetadata {
-                                model: state.model.clone(),
-                                stop_reason: state.stop_reason,
-                                usage: state.usage,
-                            },
-                        }))
-                    } else {
-                        None
+                    Err(()) => {
+                        state.failed = true;
+                        vec![Err(StreamError::ConnectionLost {
+                            kind: StreamErrorKind::TransportError,
+                            message: "Stream error".to_owned(),
+                        })]
                     }
                 },
+                stream_end_event,
             );
 
             Ok(StreamHandle::new(
@@ -446,11 +437,30 @@ impl Provider for OllamaProvider {
     }
 }
 
+/// The event for a stream that closed. Ollama ends every reply with a `done`
+/// response, so a close without one means the server failed the request.
+/// `ollama-rs` drops the server's error line, so the cause is only in the
+/// Ollama server log.
+fn stream_end_event(state: &StreamState) -> Option<Result<StreamEvent, StreamError>> {
+    // A transport failure has already been reported.
+    if state.completed || state.failed {
+        return None;
+    }
+    Some(Err(StreamError::ConnectionLost {
+        kind: StreamErrorKind::ProviderError,
+        message: "Ollama closed the response before finishing it, which means the server \
+                  failed the request; the Ollama server log has the reason"
+            .to_owned(),
+    }))
+}
+
 /// State for tracking stream parsing
 struct StreamState {
     model: Option<ModelId>,
     started: bool,
     completed: bool,
+    /// A transport error was emitted for this stream.
+    failed: bool,
     usage: Option<TokenUsage>,
     /// Current content block index (incremented per block)
     block_index: usize,
@@ -470,6 +480,7 @@ impl StreamState {
             model: ModelId::new(model).ok(),
             started: false,
             completed: false,
+            failed: false,
             usage: None,
             block_index: 0,
             text_block_open: false,
@@ -738,6 +749,24 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, Ok(StreamEvent::Completed { .. })))
         );
+    }
+
+    #[test]
+    fn a_stream_that_closes_without_a_done_response_is_an_error() {
+        let mut state = StreamState::new("test-model".to_owned());
+        let Some(Err(StreamError::ConnectionLost { kind, message })) = stream_end_event(&state)
+        else {
+            panic!("expected a stream error");
+        };
+        assert_eq!(kind, StreamErrorKind::ProviderError);
+        assert!(message.contains("server log"), "{message}");
+
+        state.failed = true;
+        assert!(stream_end_event(&state).is_none());
+
+        let mut state = StreamState::new("test-model".to_owned());
+        state.completed = true;
+        assert!(stream_end_event(&state).is_none());
     }
 
     // --- Tool calling tests ---

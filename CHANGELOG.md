@@ -15,6 +15,8 @@ commit history.
   The body is read up to a cap, and URLs in it are cut down to their host.
 - Fixed Anthropic reporting 0 input tokens in the final usage of a
   streamed response, and a `null` usage count ending the stream as an error.
+- Fixed an Ollama request that the server fails mid-stream ending as an
+  empty successful reply. It is now a stream error.
 - Anthropic configuration now rejects a thinking token budget on a known
   model that does not take one, and `max_context_tokens` follows the model.
   `AnthropicProvider::new` now runs that validation.

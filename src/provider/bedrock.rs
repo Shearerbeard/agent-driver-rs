@@ -669,12 +669,14 @@ fn tool_result_content(
     match content {
         ToolResultContent::Blocks(blocks) if content.has_images() => blocks
             .iter()
-            .map(|block| match block {
+            .filter_map(|block| match block {
+                // Converse rejects an empty text block.
+                DriverToolResultBlock::Text { text } if text.trim().is_empty() => None,
                 DriverToolResultBlock::Text { text } => {
-                    Ok(ToolResultContentBlock::Text(text.clone()))
+                    Some(Ok(ToolResultContentBlock::Text(text.clone())))
                 }
                 DriverToolResultBlock::Image { source } => {
-                    image_block(source).map(ToolResultContentBlock::Image)
+                    Some(image_block(source).map(ToolResultContentBlock::Image))
                 }
             })
             .collect(),

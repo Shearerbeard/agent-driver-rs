@@ -364,7 +364,7 @@ impl Session {
     /// A tool-result image can be one the request validator rejects: any
     /// image under [`ToolImagePolicy::Error`](crate::provider::ToolImagePolicy::Error)
     /// on a provider that cannot take it, or a URL image on a provider with no
-    /// URL form. Storing it would make every later request fail, so the
+    /// URL form (unless it would only be sent as a marker). Storing it would make every later request fail, so the
     /// result is replaced here by an error result that describes it. Other
     /// results pass through.
     pub(crate) fn storable_tool_result(&self, result: ToolResult) -> ToolResult {
@@ -1069,19 +1069,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_message_checks_against_the_session_tool_image_policy() {
-        use crate::provider::ToolImagePolicy;
+    async fn send_message_rejects_a_tool_result_image_in_a_user_message() {
         use crate::types::{ImageMediaType, ImageSource, ToolResultBlock};
 
-        // The mock has no vision, so only the Error policy rejects a
-        // tool-result image; the default policy would send a marker.
-        let session = mock_session(vec![])
-            .completion_config(
-                CompletionConfig::default().with_tool_image_policy(ToolImagePolicy::Error),
-            )
-            .build()
-            .await
-            .unwrap();
+        let session = mock_session(vec![]).build().await.unwrap();
         let source = ImageSource::from_bytes(ImageMediaType::Png, b"png").unwrap();
         let message = Message::new(
             Role::User,
@@ -1093,13 +1084,13 @@ mod tests {
         );
 
         let error = session.send_message_streaming(message).await.err().unwrap();
-        assert!(
-            matches!(
-                error,
-                SessionError::Provider(crate::error::ProviderError::UnsupportedContent { .. })
-            ),
-            "{error:?}"
-        );
+        let SessionError::Provider(crate::error::ProviderError::UnsupportedContent {
+            message, ..
+        }) = &error
+        else {
+            panic!("expected unsupported content, got {error:?}");
+        };
+        assert!(message.contains("must be in a tool message"), "{message}");
         assert!(session.messages().await.is_empty());
     }
 

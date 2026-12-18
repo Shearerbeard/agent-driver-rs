@@ -380,9 +380,10 @@ fn function_call_output(
             FunctionCallOutput::Content(
                 blocks
                     .iter()
-                    .map(|block| match block {
-                        ToolResultBlock::Text { text } => input_text(text),
-                        ToolResultBlock::Image { source } => input_image(source),
+                    .filter_map(|block| match block {
+                        ToolResultBlock::Text { text } if text.trim().is_empty() => None,
+                        ToolResultBlock::Text { text } => Some(input_text(text)),
+                        ToolResultBlock::Image { source } => Some(input_image(source)),
                     })
                     .collect(),
             )

@@ -40,8 +40,9 @@ commit history.
   with an unsupported type or invalid base64 becomes a text note. Error tool
   results stay text-only. A tool image the request would reject (any image
   under `ToolImagePolicy::Error` on a provider that cannot take it, or a URL
-  image on Bedrock or Ollama) is recorded as a failed tool call and is not
-  stored. The chat binary gains `/image <path or URL>` and
+  image on Bedrock or Ollama unless it is only sent as a marker) is recorded
+  as a failed tool call and is not stored. A tool result with an image must
+  be in a tool message. The chat binary gains `/image <path or URL>` and
   `--tool-image-policy`. Observers and `ToolFormat::serialize_result` get a
   text summary with each image reduced to a description.
   Breaking: `ProviderCapabilities.vision` is a `VisionSupport`,

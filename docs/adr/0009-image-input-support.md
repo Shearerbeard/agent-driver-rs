@@ -178,7 +178,8 @@ results that contain images:
   under this policy. It records the call as a failed tool call whose text
   says an image was dropped. Storing the image would make every later
   request on that session fail. A tool-returned URL image on a provider with
-  no URL form is handled the same way under every policy.
+  no URL form is handled the same way, unless the image would only be sent as
+  a marker.
 
 Hoisting places tool output in the user role, where a model gives it more
 authority than a tool result. A screenshot of a web page can contain text that
@@ -229,12 +230,13 @@ A single shared validator rejects, with `ProviderError::UnsupportedContent`:
 
 - an image block placed directly in an assistant, system or tool message
   (images in a tool turn belong inside the tool result),
-- a URL source on a provider that has no URL form,
+- a URL source on a provider that has no URL form, unless it is a
+  tool-result image that is only sent as a marker,
 - a user-message image sent to a model that is not known to support vision
   (section 8),
 - a tool-result image under the Error policy,
-- a tool-result image that would be hoisted but sits outside a tool-role
-  message, where the hoist does not look.
+- a tool-result image that sits outside a tool-role
+  message, where a provider can drop it.
 
 It runs in two places. Every built-in provider calls it on entry to
 `complete_stream`, so direct provider calls and `Session::complete` are

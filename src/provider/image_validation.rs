@@ -51,8 +51,8 @@ pub(crate) fn tool_image_handling(
 /// - a user-message image when the model's vision support is unsupported or
 ///   undeclared,
 /// - a tool-result image the `policy` says to reject,
-/// - a tool-result image that would be hoisted but sits outside a tool
-///   message, where the hoist does not look,
+/// - a tool-result image that sits outside a tool
+///   message, where a provider can drop it,
 /// - a URL image that would be sent to a provider with no URL form.
 ///
 /// Built-in providers call this on entry to
@@ -106,6 +106,14 @@ pub fn validate_image_content(
                     if !content.has_images() {
                         continue;
                     }
+                    // Providers map tool results only from tool messages;
+                    // elsewhere the result, and its image, can be dropped.
+                    if message.role != Role::Tool {
+                        return Err(unsupported(format!(
+                            "a tool result with an image must be in a tool message, found one in a {} message",
+                            message.role
+                        )));
+                    }
                     match tool_image_handling(capabilities, policy) {
                         ToolImageHandling::Reject => {
                             return Err(unsupported(
@@ -113,12 +121,6 @@ pub fn validate_image_content(
                             ));
                         }
                         ToolImageHandling::Marker => {}
-                        ToolImageHandling::Hoist if message.role != Role::Tool => {
-                            return Err(unsupported(format!(
-                                "a tool result with an image must be in a tool message to be sent to this provider, found one in a {:?} message",
-                                message.role
-                            )));
-                        }
                         ToolImageHandling::Native | ToolImageHandling::Hoist => {
                             content.images().try_for_each(check_url)?;
                         }
@@ -382,7 +384,7 @@ mod tests {
     }
 
     #[test]
-    fn hoisted_tool_result_image_must_be_in_a_tool_message() {
+    fn tool_result_image_must_be_in_a_tool_message() {
         let misplaced = [Message::new(
             Role::User,
             tool_image_message(inline()).content,
@@ -394,19 +396,20 @@ mod tests {
         ));
         assert!(message.contains("must be in a tool message"), "{message}");
 
-        // Natively, or as a marker, the role does not matter.
-        validate_image_content(
+        // The same holds natively and as a marker: a provider can drop a
+        // tool result that is not in a tool message.
+        let message = rejection(validate_image_content(
             &info(VisionSupport::Supported, true, true),
             &misplaced,
             ToolImagePolicy::Hoist,
-        )
-        .unwrap();
-        validate_image_content(
+        ));
+        assert!(message.contains("must be in a tool message"), "{message}");
+        let message = rejection(validate_image_content(
             &info(VisionSupport::Supported, true, false),
             &misplaced,
             ToolImagePolicy::Marker,
-        )
-        .unwrap();
+        ));
+        assert!(message.contains("must be in a tool message"), "{message}");
     }
 
     #[test]

@@ -278,11 +278,13 @@ fn tool_result_content(content: &ToolResultContent, tool_images: ToolImageHandli
         {
             blocks
                 .iter()
-                .map(|block| match block {
+                .filter_map(|block| match block {
+                    // The API rejects an empty or whitespace-only text block.
+                    ToolResultBlock::Text { text } if text.trim().is_empty() => None,
                     ToolResultBlock::Text { text } => {
-                        serde_json::json!({ "type": "text", "text": text })
+                        Some(serde_json::json!({ "type": "text", "text": text }))
                     }
-                    ToolResultBlock::Image { source } => image_block(source),
+                    ToolResultBlock::Image { source } => Some(image_block(source)),
                 })
                 .collect()
         }
@@ -724,6 +726,27 @@ mod tests {
     }
 
     #[test]
+    fn empty_text_next_to_a_tool_result_image_is_left_out() {
+        use crate::types::{ImageMediaType, Message};
+
+        let source = ImageSource::from_bytes(ImageMediaType::Png, b"hello").unwrap();
+        let messages = request_messages(vec![Message::tool_result(
+            ToolCallId::new("call_1"),
+            vec![
+                ToolResultBlock::Text {
+                    text: String::new(),
+                },
+                ToolResultBlock::Image { source },
+            ],
+            false,
+        )]);
+
+        let content = messages[0]["content"][0]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 1);
+        assert_eq!(content[0]["type"], "image");
+    }
+
+    #[test]
     fn tool_result_images_are_sent_inside_the_tool_result() {
         use crate::types::{ImageMediaType, Message};
 
@@ -889,22 +912,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_content_block_stop_cleans_tool_id() {
-        let data = r#"{"type":"content_block_stop","index":1}"#;
-        let mut state = StreamState::default();
-        state.tool_call_ids.insert(1, "toolu_01abc".to_owned());
-        state.current_block_type = Some(ContentBlockType::ToolUse);
-
-        let result = parse_anthropic_event(data, &mut state);
-        let events = result.unwrap().unwrap();
-        assert!(matches!(
-            events[0],
-            StreamEvent::ContentBlockStop { index: 1 }
-        ));
-        assert!(!state.tool_call_ids.contains_key(&1));
-    }
-
-    #[test]
     fn final_usage_keeps_the_input_tokens_from_message_start() {
         let start = r#"{"type":"message_start","message":{"id":"msg_123","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":100,"output_tokens":1}}}"#;
         let delta = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":42}}"#;
@@ -933,6 +940,22 @@ mod tests {
         };
         let usage = metadata.usage.unwrap();
         assert_eq!((usage.input_tokens, usage.output_tokens), (100, 42));
+    }
+
+    #[test]
+    fn parse_content_block_stop_cleans_tool_id() {
+        let data = r#"{"type":"content_block_stop","index":1}"#;
+        let mut state = StreamState::default();
+        state.tool_call_ids.insert(1, "toolu_01abc".to_owned());
+        state.current_block_type = Some(ContentBlockType::ToolUse);
+
+        let result = parse_anthropic_event(data, &mut state);
+        let events = result.unwrap().unwrap();
+        assert!(matches!(
+            events[0],
+            StreamEvent::ContentBlockStop { index: 1 }
+        ));
+        assert!(!state.tool_call_ids.contains_key(&1));
     }
 
     #[test]

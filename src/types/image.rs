@@ -266,6 +266,17 @@ impl ImageSource {
             url: ImageUrl::new(url)?,
         })
     }
+
+    /// The image as a single URL string: the URL itself, or a `data:` URL
+    /// for inline data. This is the form OpenAI-style wire formats take.
+    pub(crate) fn to_url_string(&self) -> String {
+        match self {
+            Self::Base64 { media_type, data } => {
+                format!("data:{media_type};base64,{}", data.as_str())
+            }
+            Self::Url { url } => url.as_str().to_owned(),
+        }
+    }
 }
 
 impl fmt::Display for ImageSource {

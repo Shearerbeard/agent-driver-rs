@@ -196,7 +196,9 @@ When hoisting:
    response, so it uses name and position only.
 3. A run is the set of tool results answering the nearest preceding assistant
    tool-call turn. The helper reads every `ToolResult` block in the run,
-   whether results arrive one per message or several in one message.
+   whether results arrive one per message or several in one message. The run
+   ends at the next assistant or user message; a system message inside it
+   does not end it.
 4. A tool result with no matching tool call, which a caller-built history can
    contain, is labeled by position alone.
 5. If a real user message follows the run, the synthetic message stays
@@ -225,7 +227,9 @@ A single shared validator rejects, with `ProviderError::UnsupportedContent`:
 - a URL source on a provider that has no URL form,
 - a user-message image sent to a model that is not known to support vision
   (section 8),
-- a tool-result image under the Error policy.
+- a tool-result image under the Error policy,
+- a tool-result image that would be hoisted but sits outside a tool-role
+  message, where the hoist does not look.
 
 It runs in two places. Every built-in provider calls it on entry to
 `complete_stream`, so direct provider calls and `Session::complete` are

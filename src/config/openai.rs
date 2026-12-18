@@ -583,10 +583,6 @@ impl OpenAiConnectionProfile {
     }
 
     /// Whether the selected model accepts image input.
-    #[allow(
-        dead_code,
-        reason = "read by the provider once its image mapping lands (ADR-0009)"
-    )]
     pub const fn vision(&self) -> VisionSupport {
         self.capabilities.vision
     }

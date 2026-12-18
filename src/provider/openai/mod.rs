@@ -119,10 +119,11 @@ impl OpenAiProvider {
             capabilities: ProviderCapabilities {
                 streaming: profile.supports_streaming(),
                 tools: true,
-                // Image mapping is not wired for this provider yet (ADR-0009).
-                vision: crate::provider::VisionSupport::Unsupported,
-                image_urls: false,
-                tool_result_images: false,
+                vision: profile.vision(),
+                image_urls: true,
+                // Responses takes images in a function-call output; Chat
+                // tool messages are text-only.
+                tool_result_images: profile.api() == crate::config::OpenAiApi::Responses,
                 extended_thinking: profile.supports_reasoning(),
                 max_context_tokens: Some(128_000),
             },
@@ -273,6 +274,80 @@ mod tests {
             crate::provider::image_validation::assert_provider_rejects_misplaced_image(&provider)
                 .await;
         }
+    }
+
+    #[test]
+    fn image_capabilities_follow_the_surface_and_the_vision_declaration() {
+        use crate::provider::VisionSupport;
+
+        let chat = OpenAiProvider::new(base_config(OpenAiModel::Gpt4o, OpenAiApi::ChatCompletions))
+            .unwrap();
+        assert_eq!(chat.info().capabilities.vision, VisionSupport::Supported);
+        assert!(chat.info().capabilities.image_urls);
+        assert!(!chat.info().capabilities.tool_result_images);
+
+        let responses =
+            OpenAiProvider::new(base_config(OpenAiModel::Gpt4o, OpenAiApi::Responses)).unwrap();
+        assert!(responses.info().capabilities.tool_result_images);
+
+        let capabilities = CustomModelCapabilities::new(true, false, true);
+        for (capabilities, expected) in [
+            (capabilities, VisionSupport::Undeclared),
+            (capabilities.with_vision(true), VisionSupport::Supported),
+            (capabilities.with_vision(false), VisionSupport::Unsupported),
+        ] {
+            let provider = OpenAiProvider::new(custom_config(
+                "org/model",
+                OpenAiApi::ChatCompletions,
+                capabilities,
+            ))
+            .unwrap();
+            assert_eq!(provider.info().capabilities.vision, expected);
+        }
+    }
+
+    /// The Responses request as built by the provider: a tool-result image
+    /// is sent inside the output for a vision model and as a marker for a
+    /// custom model that has not declared vision.
+    #[test]
+    fn responses_request_sends_tool_result_image_only_with_declared_vision() {
+        use crate::types::{ImageMediaType, ImageSource, ToolCallId, ToolResultBlock};
+
+        let history = vec![Message::tool_result(
+            ToolCallId::new("call_1"),
+            vec![ToolResultBlock::Image {
+                source: ImageSource::from_bytes(ImageMediaType::Png, b"hello").unwrap(),
+            }],
+            false,
+        )];
+        let output = |provider: &OpenAiProvider, model: &str| {
+            let request = CompletionRequest::new(ModelId::new(model).unwrap(), history.clone());
+            let wire =
+                serde_json::to_value(provider.build_responses_request(&request).unwrap()).unwrap();
+            wire["input"][0]["output"].clone()
+        };
+
+        let vision =
+            OpenAiProvider::new(base_config(OpenAiModel::Gpt4o, OpenAiApi::Responses)).unwrap();
+        assert_eq!(
+            output(&vision, "gpt-4o"),
+            serde_json::json!([{
+                "type": "input_image",
+                "detail": "auto",
+                "image_url": "data:image/png;base64,aGVsbG8="
+            }])
+        );
+
+        let undeclared = OpenAiProvider::new(custom_config(
+            "org/model",
+            OpenAiApi::Responses,
+            CustomModelCapabilities::new(true, false, true),
+        ))
+        .unwrap();
+        assert_eq!(
+            output(&undeclared, "org/model"),
+            "[image: image/png, 5 bytes]"
+        );
     }
 
     #[test]

@@ -388,6 +388,9 @@ struct StreamState {
     /// subsequent ContentBlockDelta events so that `input_json_delta`
     /// can reference the correct `ToolCallId` instead of using an empty string.
     tool_call_ids: std::collections::HashMap<usize, String>,
+    /// Input token count from `message_start`. `message_delta` usually
+    /// carries only the output count, so the final usage reuses this.
+    input_tokens: u32,
 }
 
 /// Parse an Anthropic SSE event
@@ -405,13 +408,16 @@ fn parse_anthropic_event(
 
     let events = match parsed {
         AnthropicStreamEvent::MessageStart { message } => {
+            if let Some(input_tokens) = message.usage.as_ref().and_then(|u| u.input_tokens) {
+                state.input_tokens = input_tokens;
+            }
             vec![StreamEvent::Started {
                 metadata: CompletionMetadata {
                     model: ModelId::new(message.model).ok(),
                     stop_reason: None,
                     usage: message.usage.map(|u| TokenUsage {
-                        input_tokens: u.input_tokens,
-                        output_tokens: u.output_tokens,
+                        input_tokens: u.input_tokens.unwrap_or_default(),
+                        output_tokens: u.output_tokens.unwrap_or_default(),
                     }),
                 },
             }]
@@ -537,8 +543,9 @@ fn parse_anthropic_event(
                     model: None,
                     stop_reason,
                     usage: usage.map(|u| TokenUsage {
-                        input_tokens: 0,
-                        output_tokens: u.output_tokens,
+                        // Absent, null or zero all mean "see message_start".
+                        input_tokens: u.input_tokens.unwrap_or(0).max(state.input_tokens),
+                        output_tokens: u.output_tokens.unwrap_or_default(),
                     }),
                 },
             }]
@@ -628,10 +635,11 @@ struct MessageDeltaData {
 
 #[derive(Debug, Deserialize)]
 struct UsageData {
+    /// Absent or `null` in `message_delta` unless the count changed.
     #[serde(default)]
-    input_tokens: u32,
+    input_tokens: Option<u32>,
     #[serde(default)]
-    output_tokens: u32,
+    output_tokens: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -894,6 +902,37 @@ mod tests {
             StreamEvent::ContentBlockStop { index: 1 }
         ));
         assert!(!state.tool_call_ids.contains_key(&1));
+    }
+
+    #[test]
+    fn final_usage_keeps_the_input_tokens_from_message_start() {
+        let start = r#"{"type":"message_start","message":{"id":"msg_123","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":100,"output_tokens":1}}}"#;
+        let delta = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":42}}"#;
+        let mut state = StreamState::default();
+        parse_anthropic_event(start, &mut state).unwrap().unwrap();
+
+        let events = parse_anthropic_event(delta, &mut state).unwrap().unwrap();
+        let StreamEvent::Completed { metadata } = &events[0] else {
+            panic!("expected a completed event");
+        };
+        let usage = metadata.usage.unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (100, 42));
+    }
+
+    #[test]
+    fn null_usage_counts_in_message_delta_do_not_break_the_stream() {
+        let delta = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":null,"output_tokens":42}}"#;
+        let mut state = StreamState {
+            input_tokens: 100,
+            ..StreamState::default()
+        };
+
+        let events = parse_anthropic_event(delta, &mut state).unwrap().unwrap();
+        let StreamEvent::Completed { metadata } = &events[0] else {
+            panic!("expected a completed event");
+        };
+        let usage = metadata.usage.unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (100, 42));
     }
 
     #[test]

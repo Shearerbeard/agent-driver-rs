@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use tracing;
 
 use crate::error::{McpToolError, ToolError};
-use crate::types::ToolName;
+use crate::types::{ImageMediaType, ImageSource, ToolName, ToolResultBlock, ToolResultContent};
 
 use super::definition::ToolDefinition;
 use super::executor::{DynTool, Tool, ToolContext, ToolInput, ToolResult};
@@ -248,29 +248,75 @@ impl Tool for McpToolWrapper {
             }
         };
 
-        // Check if the result is an error
-        if result.is_error.unwrap_or(false) {
-            let message = extract_text_content(&result.content);
-            return Ok(ToolResult::error(message));
-        }
-
-        let content = extract_text_content(&result.content);
-        Ok(ToolResult::text(content))
+        Ok(tool_result_from_mcp(
+            &result.content,
+            result.is_error.unwrap_or(false),
+        ))
     }
 }
 
-/// Extract text content from MCP Content blocks
-fn extract_text_content(content: &[rmcp::model::Content]) -> String {
-    let mut result = String::new();
-    for c in content {
-        if let rmcp::model::RawContent::Text(text_content) = &c.raw {
-            if !result.is_empty() {
-                result.push('\n');
-            }
-            result.push_str(&text_content.text);
-        }
+/// Convert MCP content blocks into a tool result.
+///
+/// Text and images keep their order. An image that cannot be represented
+/// becomes a text block saying what was left out. An error result is text
+/// only, so its images are described rather than kept. Audio, embedded
+/// resources and resource links are dropped, as before images were supported.
+fn tool_result_from_mcp(content: &[rmcp::model::Content], is_error: bool) -> ToolResult {
+    let blocks: Vec<ToolResultBlock> = content
+        .iter()
+        .filter_map(|c| match &c.raw {
+            rmcp::model::RawContent::Text(text) => Some(ToolResultBlock::Text {
+                text: text.text.clone(),
+            }),
+            rmcp::model::RawContent::Image(image) => Some(image_block(image)),
+            rmcp::model::RawContent::Resource(_)
+            | rmcp::model::RawContent::Audio(_)
+            | rmcp::model::RawContent::ResourceLink(_) => None,
+        })
+        .collect();
+
+    let content = ToolResultContent::Blocks(blocks);
+    if !is_error && content.has_images() {
+        return ToolResult::Success { content };
     }
-    result
+    let text = text_with_image_notes(&content);
+    if is_error {
+        ToolResult::error(text)
+    } else {
+        ToolResult::text(text)
+    }
+}
+
+/// Flatten content to text, one block per line, with images described.
+///
+/// No newline is written while the text is still empty, so leading empty
+/// blocks add nothing. Text-only results have always been joined this way.
+fn text_with_image_notes(content: &ToolResultContent) -> String {
+    let ToolResultContent::Blocks(blocks) = content else {
+        return content.summary().into_owned();
+    };
+    let mut text = String::new();
+    for block in blocks {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&ToolResultContent::Blocks(vec![block.clone()]).summary());
+    }
+    text
+}
+
+/// Map one MCP image, or describe it in text when it cannot be represented.
+fn image_block(image: &rmcp::model::RawImageContent) -> ToolResultBlock {
+    let source = image
+        .mime_type
+        .parse::<ImageMediaType>()
+        .and_then(|media_type| ImageSource::base64(media_type, image.data.as_str()));
+    match source {
+        Ok(source) => ToolResultBlock::Image { source },
+        Err(error) => ToolResultBlock::Text {
+            text: format!("[image omitted: {error}]"),
+        },
+    }
 }
 
 /// Specification for connecting to an MCP server via stdio transport.
@@ -506,19 +552,138 @@ impl Default for McpManager {
 mod tests {
     use super::*;
 
-    #[test]
-    fn extract_text_from_content() {
-        let content = vec![rmcp::model::Content::text("Hello world")];
-        assert_eq!(extract_text_content(&content), "Hello world");
+    use rmcp::model::Content;
+
+    // "png-bytes" in padded standard base64.
+    const IMAGE_B64: &str = "cG5nLWJ5dGVz";
+
+    fn success_content(result: ToolResult) -> ToolResultContent {
+        match result {
+            ToolResult::Success { content } => content,
+            ToolResult::Error { message, .. } => panic!("expected success, got error: {message}"),
+        }
+    }
+
+    fn text_block(text: &str) -> ToolResultBlock {
+        ToolResultBlock::Text {
+            text: text.to_owned(),
+        }
     }
 
     #[test]
-    fn extract_text_multiple_blocks() {
-        let content = vec![
-            rmcp::model::Content::text("Line 1"),
-            rmcp::model::Content::text("Line 2"),
-        ];
-        assert_eq!(extract_text_content(&content), "Line 1\nLine 2");
+    fn text_only_result_stays_plain_text() {
+        let single = tool_result_from_mcp(&[Content::text("Hello world")], false);
+        assert_eq!(
+            success_content(single),
+            ToolResultContent::Text("Hello world".to_owned())
+        );
+
+        let joined =
+            tool_result_from_mcp(&[Content::text("Line 1"), Content::text("Line 2")], false);
+        assert_eq!(
+            success_content(joined),
+            ToolResultContent::Text("Line 1\nLine 2".to_owned())
+        );
+    }
+
+    #[test]
+    fn leading_empty_text_blocks_add_no_blank_lines() {
+        let result = tool_result_from_mcp(
+            &[Content::text(""), Content::text(""), Content::text("a")],
+            false,
+        );
+        assert_eq!(
+            success_content(result),
+            ToolResultContent::Text("a".to_owned())
+        );
+        assert_eq!(
+            success_content(tool_result_from_mcp(&[], false)),
+            ToolResultContent::Text(String::new())
+        );
+    }
+
+    #[test]
+    fn image_is_kept_in_order_with_text() {
+        let result = tool_result_from_mcp(
+            &[
+                Content::text("before"),
+                Content::image(IMAGE_B64, "image/png"),
+                Content::text("after"),
+            ],
+            false,
+        );
+
+        let expected = ImageSource::base64(ImageMediaType::Png, IMAGE_B64).unwrap();
+        assert_eq!(
+            success_content(result),
+            ToolResultContent::Blocks(vec![
+                text_block("before"),
+                ToolResultBlock::Image { source: expected },
+                text_block("after"),
+            ])
+        );
+    }
+
+    #[test]
+    fn unsupported_media_type_becomes_a_text_marker() {
+        let result = tool_result_from_mcp(
+            &[
+                Content::text("chart"),
+                Content::image(IMAGE_B64, "image/tiff"),
+            ],
+            false,
+        );
+
+        let ToolResultContent::Text(text) = success_content(result) else {
+            panic!("a result with no usable image should be plain text");
+        };
+        assert!(text.starts_with("chart\n[image omitted: "), "got: {text}");
+        assert!(text.contains("image/tiff"), "got: {text}");
+        assert!(!text.contains(IMAGE_B64), "marker must not carry data");
+    }
+
+    #[test]
+    fn malformed_base64_becomes_a_text_marker() {
+        // Unpadded and URL-safe input are both rejected, not repaired.
+        for data in ["cG5nLWJ5dGU", "ab-_", "not base64!", ""] {
+            let result = tool_result_from_mcp(&[Content::image(data, "image/png")], false);
+            let ToolResultContent::Text(text) = success_content(result) else {
+                panic!("expected plain text for {data:?}");
+            };
+            assert!(text.starts_with("[image omitted: "), "got: {text}");
+        }
+    }
+
+    #[test]
+    fn one_bad_image_does_not_drop_a_good_one() {
+        let result = tool_result_from_mcp(
+            &[
+                Content::image(IMAGE_B64, "image/bmp"),
+                Content::image(IMAGE_B64, "image/jpeg"),
+            ],
+            false,
+        );
+
+        let content = success_content(result);
+        assert_eq!(content.images().count(), 1);
+        assert!(content.summary().starts_with("[image omitted: "));
+    }
+
+    #[test]
+    fn error_result_keeps_text_and_describes_the_image() {
+        let result = tool_result_from_mcp(
+            &[
+                Content::text("render failed"),
+                Content::image(IMAGE_B64, "image/png"),
+            ],
+            true,
+        );
+
+        let ToolResult::Error { message, code } = result else {
+            panic!("expected an error result");
+        };
+        assert_eq!(message, "render failed\n[image: image/png, 9 bytes]");
+        assert_eq!(code, None);
     }
 
     #[test]

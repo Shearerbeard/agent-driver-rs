@@ -2,10 +2,13 @@
 //!
 //! This module defines the core `Provider` trait that all LLM providers implement.
 
+pub(crate) mod image_validation;
 pub(crate) mod ordered_runs;
 mod retry;
 pub(crate) mod stream_adapter;
+pub(crate) mod tool_image_hoist;
 
+pub use image_validation::validate_image_content;
 pub use retry::{RetryConfig, with_retry};
 
 use std::future::Future;
@@ -91,7 +94,12 @@ pub struct CompletionConfig {
     pub temperature: Option<Temperature>,
     /// Stop sequences
     pub stop_sequences: Vec<String>,
+    /// What to do with images in tool results on providers or targets whose
+    /// tool results cannot carry images
+    pub tool_image_policy: ToolImagePolicy,
 }
+
+pub use crate::types::{ToolImagePolicy, VisionSupport};
 
 impl CompletionConfig {
     /// Create with builder-style validation
@@ -100,7 +108,15 @@ impl CompletionConfig {
             max_tokens,
             temperature: None,
             stop_sequences: Vec::new(),
+            tool_image_policy: ToolImagePolicy::default(),
         }
+    }
+
+    /// Set the policy for tool-result images on text-only wire formats
+    #[must_use]
+    pub fn with_tool_image_policy(mut self, policy: ToolImagePolicy) -> Self {
+        self.tool_image_policy = policy;
+        self
     }
 
     /// Set the temperature
@@ -172,8 +188,14 @@ pub struct ProviderCapabilities {
     pub streaming: bool,
     /// Supports tool/function calling
     pub tools: bool,
-    /// Supports vision/images
-    pub vision: bool,
+    /// Whether the configured model accepts image input
+    pub vision: VisionSupport,
+    /// Accepts an image given as a URL. When `false`, only inline images can
+    /// be sent; the library never fetches a URL itself.
+    pub image_urls: bool,
+    /// Accepts images inside tool results. When `false`, the request's
+    /// [`ToolImagePolicy`] decides what happens to them.
+    pub tool_result_images: bool,
     /// Supports extended thinking
     pub extended_thinking: bool,
     /// Maximum context tokens (if known)

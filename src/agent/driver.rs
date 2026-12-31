@@ -9,7 +9,7 @@ use crate::streaming::{
     CollectedResponse, CompletionMetadata, ResponseAccumulator, StopReason, StreamDelta,
     StreamEvent,
 };
-use crate::types::{ContentBlock, Message, Role, ToolName};
+use crate::types::{ContentBlock, Message, Role, ToolName, ToolResultContent};
 
 use super::config::AgentLoopConfig;
 use super::observer::{AgentEvent, AgentObserver, LoopStopReason, NoOpObserver};
@@ -116,6 +116,17 @@ impl<'s> AgentLoop<'s> {
     /// 4. Repeat until no more tool calls, or a limit is hit
     #[must_use = "ignoring this result can silently drop agent loop errors"]
     pub async fn run(self, message: impl Into<String>) -> Result<AgentOutcome, AgentLoopError> {
+        self.run_message(Message::user(message)).await
+    }
+
+    /// Run the agent loop with a full initial user message, for example one
+    /// with images.
+    ///
+    /// Behaves like [`run`](Self::run). The message must have the user role
+    /// and is checked before it is stored, as described on
+    /// [`Session::send_message_streaming`].
+    #[must_use = "ignoring this result can silently drop agent loop errors"]
+    pub async fn run_message(self, message: Message) -> Result<AgentOutcome, AgentLoopError> {
         #[cfg(feature = "phoenix")]
         let agent_name = self.config.name.as_deref().unwrap_or("agent_loop");
         #[cfg(feature = "phoenix")]
@@ -143,7 +154,7 @@ impl<'s> AgentLoop<'s> {
             .as_ref()
             .zip(tracer.as_ref())
             .and_then(|(span, t)| span.create_session_span(t, "session.send"));
-        let handle = match self.session.send_streaming(message).await {
+        let handle = match self.session.send_message_streaming(message).await {
             Ok(h) => h,
             Err(e) => {
                 return self
@@ -560,7 +571,7 @@ async fn execute_tools(
                     Ok(ti) => ti,
                     Err(e) => {
                         let err = format!("Invalid tool input: {e}");
-                        return (id, name, err, true);
+                        return (id, name, ToolResultContent::Text(err), true);
                     }
                 };
 
@@ -568,18 +579,18 @@ async fn execute_tools(
                 match session.get_tool(&name).await {
                     Some(tool) => match tool.execute(&tool_input, &ctx).await {
                         Ok(result) => {
+                            let result = session.storable_tool_result(result);
                             let is_error = result.is_error();
-                            let content = result.content().to_owned();
-                            (id, name, content, is_error)
+                            (id, name, result.into_content(), is_error)
                         }
                         Err(e) => {
                             let err = format!("Tool execution error: {e}");
-                            (id, name, err, true)
+                            (id, name, ToolResultContent::Text(err), true)
                         }
                     },
                     None => {
                         let err = format!("Tool execution error: tool '{name}' not found");
-                        (id, name, err, true)
+                        (id, name, ToolResultContent::Text(err), true)
                     }
                 }
             }
@@ -596,21 +607,21 @@ async fn execute_tools(
     let mut first_error = None;
 
     for (id, name, content, is_error) in results {
-        // Emit observer event first (observer borrows the result)
+        // Observers get text only: images are reduced to a description.
+        let summary = content.summary().into_owned();
+        if is_error && first_error.is_none() {
+            first_error = Some((name.clone(), summary.clone()));
+        }
         observer
             .on_event(&AgentEvent::ToolCallComplete {
                 id: id.clone(),
                 name: name.clone(),
-                result: content.clone(),
+                result: summary,
                 is_error,
             })
             .await;
 
-        if is_error && first_error.is_none() {
-            first_error = Some((name.clone(), content.clone()));
-        }
-
-        // Move content into message
+        // Move content, images included, into the message
         session
             .add_message(Message::tool_result(id, content, is_error))
             .await;

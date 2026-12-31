@@ -81,7 +81,7 @@ mod tests {
         let results = session.process_tool_calls(&response).await.unwrap();
         assert_eq!(results.len(), 1);
         assert!(results[0].is_success());
-        assert_eq!(results[0].content(), "echoed!");
+        assert_eq!(results[0].summary(), "echoed!");
 
         // Step 3: continue streaming to get the final text response
         let handle = session.continue_streaming().await.unwrap();

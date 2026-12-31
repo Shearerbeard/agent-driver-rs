@@ -7,6 +7,7 @@ A Rust library providing a unified abstraction over multiple LLM providers with 
 - **5-provider support**: Anthropic Claude, OpenAI (GPT-4o, GPT-5.x, o-series), AWS Bedrock, OpenRouter, Ollama
 - **Streaming-first**: All providers emit standard `StreamEvent` types
 - **Tool calling**: Dynamic tool registration, JSON Schema input validation, native + MCP tools
+- **Image input**: Images in user messages and in tool or MCP results, as base64 or URL (see `docs/PROVIDERS.md`)
 - **Agent loop**: Typed infrastructure for multi-turn tool-calling conversations with observer pattern
 - **Session management**: Mutable system prompts, message history with trimming, split-lock concurrency
 - **Task tracking**: Cascading cancellation via `CancellationToken`, `TaskPool` with registration-before-execution
@@ -59,6 +60,7 @@ on Bedrock require AWS credentials and `BEDROCK_INFERENCE_PROFILE`; see
 | Run Anthropic chat | `cargo run --bin chat` | `.env` with `PROVIDER=anthropic`, `ANTHROPIC_API_KEY` |
 | Run local Ollama chat | `PROVIDER=ollama cargo run --no-default-features --features ollama --bin chat` | `ollama serve` |
 | Run Bedrock chat | `PROVIDER=bedrock cargo run --no-default-features --features bedrock --bin chat` | AWS credentials, `BEDROCK_INFERENCE_PROFILE` |
+| Chat with an image | In the chat, type `/image path/to/file.png`, then your question | A vision-capable model |
 | Live MCP tool smoke | `echo "List docs/adr" \| PROVIDER=bedrock cargo run --features "bedrock mcp" --bin chat -- --mcp "npx -y @modelcontextprotocol/server-filesystem $(pwd)"` | AWS credentials, Node/npm |
 | Phoenix mock tracing | `cargo run --example phoenix_integration_mock --features phoenix` | No provider key |
 | Benchmark smoke | `cd bench && OPENAI_API_KEY=test cargo run -- -n 1 -w 0 -s cold_start --json` | No live API call |

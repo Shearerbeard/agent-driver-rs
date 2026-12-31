@@ -34,14 +34,15 @@ pub mod types;
 
 // Re-exports for convenience
 pub use error::{
-    AgentDriverError, AgentLoopError, AuthErrorKind, ConfigError, McpToolError, ModelIdError,
-    ProviderError, SessionError, StreamError, StreamErrorKind, TaskPoolError, TemperatureError,
-    ToolError, ToolNameError,
+    AgentDriverError, AgentLoopError, AuthErrorKind, ConfigError, ImageSourceError, McpToolError,
+    ModelIdError, ProviderError, SessionError, StreamError, StreamErrorKind, TaskPoolError,
+    TemperatureError, ToolError, ToolNameError,
 };
 
 pub use types::{
-    ContentBlock, CorrelationId, MaxTokens, Message, ModelId, Role, SystemPrompt, Temperature,
-    ToolCallId, ToolName, ToolResultContent,
+    Base64Data, ContentBlock, CorrelationId, ImageMediaType, ImageSource, ImageUrl, MaxTokens,
+    Message, ModelId, Role, SystemPrompt, Temperature, ToolCallId, ToolImagePolicy, ToolName,
+    ToolResultBlock, ToolResultContent, VisionSupport,
 };
 
 pub use config::ProviderConfig;

@@ -15,7 +15,7 @@ A Rust library providing a unified abstraction over multiple LLM providers with 
 
 ## Prerequisites
 
-- **Rust 1.91.1+** (MSRV declared in `Cargo.toml`, pinned via `rust-toolchain.toml`)
+- **Rust 1.94.1+** for all features, including builds without Bedrock. `rust-toolchain.toml` pins Rust 1.95.0 for development.
 - Edition 2024
 - `make` (for the `make check` / `make deny` / `make unused-deps` gates)
 

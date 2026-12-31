@@ -197,16 +197,28 @@ async fn read_error_body(mut response: reqwest::Response) -> String {
 }
 
 /// Cut every `http` or `https` URL in `text` down to its scheme and host,
-/// and drop every inline `data:image/` URL.
+/// and drop inline image payloads (`data:image/...` URLs and JSON base64
+/// `"data"` fields).
 ///
-/// A provider can echo a request's image URL in its error, and the path or
-/// query of such a URL can be a credential. This matches what
-/// [`ImageSource`](crate::types::ImageSource) shows of a URL.
+/// A provider can echo a request's image URL or base64 payload in its error,
+/// and the path or query of a URL can carry a credential. This matches what
+/// [`ImageSource`](crate::types::ImageSource) shows of an image.
 ///
 /// The text is usually JSON, so a URL may be written with `\/` for `/` and
 /// `\u0026` for `&`. A backslash therefore does not end a URL; only
 /// whitespace, a quote or an angle bracket does. That can swallow a little
 /// text after the URL, which is the safe direction.
+fn redact_error_body(text: &str) -> String {
+    let lowercase = text.to_ascii_lowercase();
+    let mentions_inline_image = lowercase.contains("base64")
+        || lowercase.contains("image/")
+        || lowercase.contains("image\\/")
+        || lowercase.contains("image\\\\/");
+    let after_urls = redact_urls(text);
+    let after_data = redact_base64_data_fields(&after_urls, mentions_inline_image);
+    redact_long_base64_runs(&after_data)
+}
+
 fn redact_urls(text: &str) -> String {
     const ENDS_URL: &[char] = &['"', '\'', '<', '>', '`'];
     const STARTS_URL: &[&str] = &[
@@ -214,7 +226,11 @@ fn redact_urls(text: &str) -> String {
         "http://",
         "https:\\/\\/",
         "http:\\/\\/",
+        "https:\\\\/\\\\/",
+        "http:\\\\/\\\\/",
         "data:image/",
+        "data:image\\/",
+        "data:image\\\\/",
     ];
     // ASCII lowercasing keeps byte offsets, so the two strings split alike.
     let lowercase = text.to_ascii_lowercase();
@@ -244,12 +260,11 @@ fn redact_urls(text: &str) -> String {
         if lowercase_from_url.starts_with("data:") {
             redacted.push_str("[redacted image data]");
         } else {
-            let host = url::Url::parse(&found.replace("\\/", "/"))
-                .ok()
-                .and_then(|url| {
-                    url.host_str()
-                        .map(|host| format!("{}://{host}", url.scheme()))
-                });
+            let normalized = found.replace("\\\\/", "/").replace("\\/", "/");
+            let host = url::Url::parse(&normalized).ok().and_then(|url| {
+                url.host_str()
+                    .map(|host| format!("{}://{host}", url.scheme()))
+            });
             match host {
                 Some(host) => {
                     redacted.push_str(&host);
@@ -264,11 +279,255 @@ fn redact_urls(text: &str) -> String {
     redacted
 }
 
+/// Return whether `value` looks like an inline RFC 4648 base64 payload.
+///
+/// Uses the strict standard base64 alphabet (no `_` or `-`, so error codes
+/// like `context_length_exceeded` never match), allows JSON-escaped solidi
+/// (`\/` and `\\/`) and a trailing `\` or `\\` from an 8 KB read truncation,
+/// and requires either `=` padding (length >= 8) or length >= 24.
+fn looks_like_base64_payload(value: &str) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    let mut decoded_chars = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' | b'=' => {
+                decoded_chars += 1;
+                i += 1;
+            }
+            b'\\' if bytes.get(i + 1) == Some(&b'/') => {
+                decoded_chars += 1;
+                i += 2;
+            }
+            b'\\' if bytes.get(i + 1) == Some(&b'\\') && bytes.get(i + 2) == Some(&b'/') => {
+                decoded_chars += 1;
+                i += 3;
+            }
+            // Truncation right inside a `\/` or `\\/` escape at end of input.
+            b'\\' if i + 1 == bytes.len() => i += 1,
+            b'\\' if bytes.get(i + 1) == Some(&b'\\') && i + 2 == bytes.len() => i += 2,
+            _ => return false,
+        }
+    }
+    (value.ends_with('=') && decoded_chars >= 8) || decoded_chars >= 24
+}
+
+/// Redact key-independent runs of 64+ standard base64 characters (catching
+/// Python-style dicts, deeply escaped JSON strings, and bare base64 payloads
+/// echoed in prose).
+fn redact_long_base64_runs(text: &str) -> String {
+    const MIN_BASE64_RUN_CHARS: usize = 64;
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_alphanumeric() && !matches!(bytes[i], b'+' | b'/') {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut count = 0usize;
+        let mut has_upper = false;
+        let mut has_lower = false;
+        let mut has_digit = false;
+        let mut has_symbol = false;
+
+        while i < bytes.len() {
+            match bytes[i] {
+                b'A'..=b'Z' => {
+                    has_upper = true;
+                    count += 1;
+                    i += 1;
+                }
+                b'a'..=b'z' => {
+                    has_lower = true;
+                    count += 1;
+                    i += 1;
+                }
+                b'0'..=b'9' => {
+                    has_digit = true;
+                    count += 1;
+                    i += 1;
+                }
+                b'+' | b'/' | b'=' => {
+                    has_symbol = true;
+                    count += 1;
+                    i += 1;
+                }
+                b'\\' if bytes.get(i + 1) == Some(&b'/') => {
+                    has_symbol = true;
+                    count += 1;
+                    i += 2;
+                }
+                b'\\' if bytes.get(i + 1) == Some(&b'\\') && bytes.get(i + 2) == Some(&b'/') => {
+                    has_symbol = true;
+                    count += 1;
+                    i += 3;
+                }
+                b'\\' if i + 1 == bytes.len() => i += 1,
+                b'\\' if bytes.get(i + 1) == Some(&b'\\') && i + 2 == bytes.len() => i += 2,
+                _ => break,
+            }
+        }
+
+        let classes = usize::from(has_upper)
+            + usize::from(has_lower)
+            + usize::from(has_digit)
+            + usize::from(has_symbol);
+        if count >= MIN_BASE64_RUN_CHARS && classes >= 2 {
+            if let Some(prefix) = text.get(copied..start) {
+                out.push_str(prefix);
+            }
+            out.push_str("[redacted image data]");
+            copied = i;
+        }
+    }
+
+    if let Some(tail) = text.get(copied..) {
+        out.push_str(tail);
+    }
+    out
+}
+
+/// Find the next `"data"` or escaped `\"data\"` JSON key in `lowercase`.
+fn find_next_data_key(lowercase: &str) -> Option<(usize, bool)> {
+    match (lowercase.find(r#"\"data\""#), lowercase.find(r#""data""#)) {
+        (Some(escaped), Some(plain)) => {
+            if escaped <= plain {
+                Some((escaped, true))
+            } else {
+                Some((plain, false))
+            }
+        }
+        (Some(escaped), None) => Some((escaped, true)),
+        (None, Some(plain)) => Some((plain, false)),
+        (None, None) => None,
+    }
+}
+
+/// Byte offset of the closing quote for a JSON string value starting at
+/// `value_start`, or `value_start.len()` when truncated mid-string.
+fn find_json_string_end(value_start: &str, escaped_quotes: bool) -> usize {
+    if escaped_quotes {
+        let mut iter = value_start.char_indices().peekable();
+        while let Some((idx, ch)) = iter.next() {
+            if ch == '"' {
+                return idx;
+            }
+            if ch == '\\' {
+                if let Some(&(_, '"')) = iter.peek() {
+                    return idx;
+                }
+                // Consume the escaped character (e.g. `\\` or `\/`).
+                let _ = iter.next();
+            }
+        }
+        return value_start.len();
+    }
+
+    let mut iter = value_start.char_indices();
+    while let Some((idx, ch)) = iter.next() {
+        if ch == '\\' {
+            let _ = iter.next();
+            continue;
+        }
+        if ch == '"' {
+            return idx;
+        }
+    }
+    value_start.len()
+}
+
+/// Replace string values of JSON `"data"` (and escaped `\"data\"`) fields with
+/// `[redacted image data]` when the body mentions inline image/base64 content
+/// or the value itself looks like base64 (covering sorted JSON truncated
+/// before sibling `"media_type"`/`"type"` keys appear).
+fn redact_base64_data_fields(text: &str, mentions_inline_image: bool) -> String {
+    let lowercase = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut lowercase_rest = lowercase.as_str();
+
+    while let Some((key_start, escaped)) = find_next_data_key(lowercase_rest) {
+        let key_len = if escaped {
+            r#"\"data\""#.len()
+        } else {
+            r#""data""#.len()
+        };
+        let (Some((before, from_key)), Some((_, lower_from_key))) = (
+            rest.split_at_checked(key_start),
+            lowercase_rest.split_at_checked(key_start),
+        ) else {
+            break;
+        };
+        let (Some((key, after_key)), Some((_, lower_after_key))) = (
+            from_key.split_at_checked(key_len),
+            lower_from_key.split_at_checked(key_len),
+        ) else {
+            break;
+        };
+
+        out.push_str(before);
+        out.push_str(key);
+
+        let trimmed_ws = after_key.trim_start();
+        let ws_before_colon = after_key.len() - trimmed_ws.len();
+        let Some(after_colon) = trimmed_ws.strip_prefix(':') else {
+            rest = after_key;
+            lowercase_rest = lower_after_key;
+            continue;
+        };
+        let trimmed_after_colon = after_colon.trim_start();
+        let ws_after_colon = after_colon.len() - trimmed_after_colon.len();
+        let open_quote = if escaped { r#"\""# } else { "\"" };
+        let Some(value_start) = trimmed_after_colon.strip_prefix(open_quote) else {
+            rest = after_key;
+            lowercase_rest = lower_after_key;
+            continue;
+        };
+
+        let prefix_len = ws_before_colon + 1 + ws_after_colon + open_quote.len();
+        let (Some((between, _)), Some((_, lower_value_start))) = (
+            after_key.split_at_checked(prefix_len),
+            lower_after_key.split_at_checked(prefix_len),
+        ) else {
+            break;
+        };
+        out.push_str(between);
+
+        let value_len = find_json_string_end(value_start, escaped);
+        let (Some((value, after_value)), Some((_, lower_after_value))) = (
+            value_start.split_at_checked(value_len),
+            lower_value_start.split_at_checked(value_len),
+        ) else {
+            break;
+        };
+        let redact_for_image_context =
+            mentions_inline_image && !value.is_empty() && !value.chars().any(char::is_whitespace);
+        if redact_for_image_context || looks_like_base64_payload(value) {
+            out.push_str("[redacted image data]");
+        } else {
+            out.push_str(value);
+        }
+        rest = after_value;
+        lowercase_rest = lower_after_value;
+    }
+
+    out.push_str(rest);
+    out
+}
+
 /// Message for a non-success HTTP status, with the response body appended
-/// when there is one. URLs in the body are cut down to their host. The
-/// wording before the body is `reqwest_eventsource`'s.
+/// when there is one. URLs in the body are cut down to their host and inline
+/// image data is redacted. The wording before the body is
+/// `reqwest_eventsource`'s.
 fn status_error_message(status: reqwest::StatusCode, body: &str) -> String {
-    let body = redact_urls(body.trim());
+    let body = redact_error_body(body.trim());
     let body = body.as_str();
     if body.is_empty() {
         return format!("Invalid status code: {status}");
@@ -483,16 +742,128 @@ mod error_body_tests {
         let solidus =
             r#"{"message":"no https:\/\/b.example.com\/a.png?X-Amz-Signature=SECRET here"}"#;
         let inline = r#"{"url":"data:image/png;base64,SECRETDATA"}"#;
+        let escaped_inline = r#"{"url":"data:image\/png;base64,SECRETDATA"}"#;
 
         assert_eq!(
-            redact_urls(ampersand),
+            redact_error_body(ampersand),
             r#"{"message":"no https://b.example.com/[redacted]"}"#
         );
         assert_eq!(
-            redact_urls(solidus),
+            redact_error_body(solidus),
             r#"{"message":"no https://b.example.com/[redacted] here"}"#
         );
-        assert_eq!(redact_urls(inline), r#"{"url":"[redacted image data]"}"#);
+        assert_eq!(
+            redact_error_body(inline),
+            r#"{"url":"[redacted image data]"}"#
+        );
+        assert_eq!(
+            redact_error_body(escaped_inline),
+            r#"{"url":"[redacted image data]"}"#
+        );
+    }
+
+    #[test]
+    fn native_anthropic_base64_image_payload_is_redacted_while_preserving_diagnostics() {
+        let native = r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long","source":{"type":"base64","media_type":"image/png","data":"U0VOU0lORUw="}}}"#;
+        let escaped = r#"{"type":"error","error":{"message":"prompt is too long: {\"source\":{\"type\":\"base64\",\"media_type\":\"image\\/png\",\"data\":\"U0VOU0lORUw=\"}}"}}"#;
+        let truncated =
+            r#"{"source":{"type":"base64","media_type":"image/png","data":"U0VOU0lORUw"#;
+
+        for (case, input) in [
+            ("native", native),
+            ("escaped", escaped),
+            ("truncated", truncated),
+        ] {
+            let msg = status_error_message(reqwest::StatusCode::BAD_REQUEST, input);
+            assert!(
+                !msg.contains("U0VOU0lORUw"),
+                "{case}: sentinel leaked into {msg}"
+            );
+            assert!(msg.contains("400 Bad Request"), "{case}: {msg}");
+            assert!(msg.contains("[redacted image data]"), "{case}: {msg}");
+        }
+
+        let native_msg = status_error_message(reqwest::StatusCode::BAD_REQUEST, native);
+        assert!(
+            crate::error::is_context_window_message(&native_msg),
+            "context-overflow classification must survive redaction: {native_msg}"
+        );
+    }
+
+    #[test]
+    fn truncated_sorted_json_field_only_and_double_escaped_payloads_are_redacted() {
+        // Sorted JSON truncated inside `"data"` before `"media_type"` or `"type"` appear.
+        let truncated_sorted = format!(r#"{{"source":{{"data":"U0VOU0lORUw{}"#, "A".repeat(4000));
+        let msg = status_error_message(reqwest::StatusCode::BAD_REQUEST, &truncated_sorted);
+        assert!(!msg.contains("U0VOU0lORUw"), "{msg}");
+        assert!(msg.contains("[redacted image data]"), "{msg}");
+
+        // Field-only echo with no sibling `"base64"` or `"image/"`.
+        let field_only = r#"{"error":{"message":"invalid source.data","data":"U0VOU0lORUw="}}"#;
+        let msg = status_error_message(reqwest::StatusCode::BAD_REQUEST, field_only);
+        assert!(!msg.contains("U0VOU0lORUw"), "{msg}");
+        assert!(msg.contains("[redacted image data]"), "{msg}");
+
+        // Double-escaped JSON strings inside `"message"` for both data URLs and HTTPS URLs.
+        let double_escaped_data =
+            r#"{"message":"bad: {\"url\":\"data:image\\/png;base64,SECRETDATA\"}"}"#;
+        let msg = status_error_message(reqwest::StatusCode::BAD_REQUEST, double_escaped_data);
+        assert!(!msg.contains("SECRETDATA"), "{msg}");
+        assert!(msg.contains("[redacted image data]"), "{msg}");
+
+        let double_escaped_https = r#"{"message":"bad: {\"url\":\"https:\\/\\/user:pw@img.example.com\\/a.png?sig=SECRET\"}"}"#;
+        let msg = status_error_message(reqwest::StatusCode::BAD_REQUEST, double_escaped_https);
+        assert!(!msg.contains("SECRET") && !msg.contains("user:pw"), "{msg}");
+        assert!(msg.contains("https://img.example.com/[redacted]"), "{msg}");
+
+        // Plain prose inside `"data"` with no image markers stays readable.
+        let prose_data =
+            r#"{"error":{"message":"prompt is too long","data":"unexpected token in body"}}"#;
+        let msg = status_error_message(reqwest::StatusCode::BAD_REQUEST, prose_data);
+        assert!(msg.contains("unexpected token in body"), "{msg}");
+
+        // Diagnostic codes like `context_length_exceeded` in `"data"` are not
+        // mistaken for base64, and prose in `"data"` survives even alongside image markers.
+        let overflow_code =
+            r#"{"error":{"message":"Bad request","data":"context_length_exceeded"}}"#;
+        let msg = status_error_message(reqwest::StatusCode::BAD_REQUEST, overflow_code);
+        assert!(
+            crate::error::is_context_window_message(&msg),
+            "overflow code in data field must not be redacted: {msg}"
+        );
+        let prose_with_image_marker =
+            r#"{"error":{"media_type":"image/png","data":"prompt is too long"}}"#;
+        let msg = status_error_message(reqwest::StatusCode::BAD_REQUEST, prose_with_image_marker);
+        assert!(msg.contains("prompt is too long"), "{msg}");
+
+        // Truncation right after a backslash inside `\/` still redacts.
+        let trailing_slash = format!(r#"{{"source":{{"data":"U0VOU0lORUw{}\\"#, "A".repeat(40));
+        let msg = status_error_message(reqwest::StatusCode::BAD_REQUEST, &trailing_slash);
+        assert!(!msg.contains("U0VOU0lORUw"), "{msg}");
+        assert!(msg.contains("[redacted image data]"), "{msg}");
+
+        // Long base64 payloads in Python dicts, triple-escaped JSON, and prose are caught.
+        let long_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        for (label, body) in [
+            (
+                "python_dict",
+                format!(
+                    r#"{{"message":"input_value={{'type': 'base64', 'data': '{long_b64}'}}"}}"#
+                ),
+            ),
+            (
+                "triple_escaped",
+                format!(r#"{{"message":"\\\"data\\\":\\\"{long_b64}\\\""}}"#),
+            ),
+            (
+                "bare_prose",
+                format!(r#"{{"message":"invalid base64: {long_b64}"}}"#),
+            ),
+        ] {
+            let msg = status_error_message(reqwest::StatusCode::BAD_REQUEST, &body);
+            assert!(!msg.contains("iVBORw0KGgo"), "{label}: leaked into {msg}");
+            assert!(msg.contains("[redacted image data]"), "{label}: {msg}");
+        }
     }
 
     #[test]

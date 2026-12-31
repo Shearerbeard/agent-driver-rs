@@ -1028,6 +1028,89 @@ mod tests {
         );
         assert!(crate::error::is_context_window_message(message));
     }
+
+    #[tokio::test]
+    async fn http_error_redacts_echoed_image_payloads_in_error_and_observer() {
+        use std::sync::{Arc, Mutex};
+
+        use crate::agent::{AgentEvent, AgentLoop, AgentObserver};
+        use crate::provider::stream_adapter::test_support::serve_response;
+        use crate::session::SessionBuilder;
+
+        struct RecordingObserver(Arc<Mutex<Vec<String>>>);
+        #[async_trait::async_trait]
+        impl AgentObserver for RecordingObserver {
+            async fn on_event(&self, event: &AgentEvent) {
+                self.0.lock().unwrap().push(format!("{event:?}"));
+            }
+        }
+
+        let sentinel = "U0VOU0lORUw=";
+        let secret = "SignedCredSecret99";
+
+        for (label, body) in [
+            (
+                "native_base64_and_url",
+                format!(
+                    r#"{{"type":"error","error":{{"type":"invalid_request_error","message":"prompt is too long for https://user:pw@img.example.com/a.png?sig={secret}","source":{{"type":"base64","media_type":"image/png","data":"{sentinel}"}}}}}}"#
+                ),
+            ),
+            (
+                "escaped_data_url",
+                format!(
+                    r#"{{"type":"error","error":{{"type":"invalid_request_error","message":"prompt is too long: data:image\/png;base64,{sentinel} and https:\/\/img.example.com\/a.png?sig={secret}"}}}}"#
+                ),
+            ),
+        ] {
+            let endpoint = serve_response("400 Bad Request", "application/json", body).await;
+            let config: AnthropicConfig = serde_json::from_value(serde_json::json!({
+                "api_key": "offline-test-key",
+                "model": "claude-sonnet-5-5",
+                "max_tokens": 1024
+            }))
+            .unwrap();
+            let provider = AnthropicProvider::new(config)
+                .unwrap()
+                .with_endpoint(endpoint);
+            let session = SessionBuilder::new()
+                .with_provider(provider)
+                .model(ModelId::new("claude-sonnet-5-5").unwrap())
+                .build()
+                .await
+                .unwrap();
+
+            let observed = Arc::new(Mutex::new(Vec::new()));
+            let err = AgentLoop::new(&session)
+                .with_observer(RecordingObserver(Arc::clone(&observed)))
+                .run("hello")
+                .await
+                .unwrap_err();
+
+            let rendered = err.to_string();
+            assert!(
+                rendered.contains("400 Bad Request"),
+                "{label}: status must be preserved: {rendered}"
+            );
+            assert!(
+                err.is_context_overflow(),
+                "{label}: context-overflow classification must be preserved: {rendered}"
+            );
+            assert!(
+                !rendered.contains(sentinel) && !rendered.contains(secret),
+                "{label}: sensitive payload leaked in error: {rendered}"
+            );
+            assert!(
+                rendered.contains("[redacted image data]"),
+                "{label}: expected image redaction marker: {rendered}"
+            );
+
+            let events = observed.lock().unwrap().join("\n");
+            assert!(
+                !events.contains(sentinel) && !events.contains(secret),
+                "{label}: sensitive payload leaked in observer events: {events}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

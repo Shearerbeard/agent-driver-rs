@@ -12,7 +12,9 @@ commit history.
   `WellKnownAnthropicModel` and to `list_models`; the retired ids still parse.
 - Fixed HTTP error responses from Anthropic and OpenRouter losing their body.
   The error now includes the provider's message, not just the status.
-  The body is read up to a cap, and URLs in it are cut down to their host.
+  The body is read up to a cap, URLs in it are cut down to their host, and
+  echoed inline image data (`data:image/...` URLs and base64 payloads) is
+  redacted while keeping status and context-overflow diagnostics intact.
 - Fixed Anthropic reporting 0 input tokens in the final usage of a
   streamed response, and a `null` usage count ending the stream as an error.
 - Fixed an Ollama request that the server fails mid-stream ending as an

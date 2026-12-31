@@ -10,6 +10,9 @@ applications don't implement the same provider rules twice. Direct
 `Provider::complete_stream` callers must not need `Session` or `AgentLoop` to
 get those checks.
 
+Validate the final request against the target model. Per-request overrides
+can invalidate an otherwise valid configuration.
+
 Session history stays provider-neutral. Wire-format conversion and replay
 rules belong in provider implementations. A transport's ability to represent
 content is distinct from the addressed model's support for it; document any
@@ -33,6 +36,8 @@ lib.rs
   +-- types/                  (depends on: error)
   |   +-- model.rs            (ModelId, MaxTokens, Temperature)
   |   +-- message.rs          (Role, Message, ContentBlock, ToolName, ToolCallId, SystemPrompt)
+  |   +-- image.rs            (ImageSource, ImageMediaType, Base64Data, ImageUrl)
+  |   +-- capabilities.rs     (VisionSupport, ToolImagePolicy)
   |   +-- correlation.rs      (CorrelationId)
   |
   +-- config/                 (depends on: types, error)

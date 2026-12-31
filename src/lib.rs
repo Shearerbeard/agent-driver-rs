@@ -41,8 +41,8 @@ pub use error::{
 
 pub use types::{
     Base64Data, ContentBlock, CorrelationId, ImageMediaType, ImageSource, ImageUrl, MaxTokens,
-    Message, ModelId, Role, SystemPrompt, Temperature, ToolCallId, ToolName, ToolResultBlock,
-    ToolResultContent,
+    Message, ModelId, Role, SystemPrompt, Temperature, ToolCallId, ToolImagePolicy, ToolName,
+    ToolResultBlock, ToolResultContent, VisionSupport,
 };
 
 pub use config::ProviderConfig;
@@ -61,7 +61,7 @@ pub use task::{TaskHandle, TaskPool, spawn_tracked};
 
 pub use provider::{
     BoxedProvider, CompletionConfig, CompletionRequest, Provider, ProviderCapabilities,
-    ProviderContext, ProviderInfo, SharedProvider, ToolImagePolicy, VisionSupport,
+    ProviderContext, ProviderInfo, SharedProvider,
 };
 
 #[cfg(feature = "phoenix")]

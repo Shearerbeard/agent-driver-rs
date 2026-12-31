@@ -33,6 +33,8 @@ lib.rs
   +-- types/                  (depends on: error)
   |   +-- model.rs            (ModelId, MaxTokens, Temperature)
   |   +-- message.rs          (Role, Message, ContentBlock, ToolName, ToolCallId, SystemPrompt)
+  |   +-- image.rs            (ImageSource, ImageMediaType, Base64Data, ImageUrl)
+  |   +-- capabilities.rs     (VisionSupport, ToolImagePolicy)
   |   +-- correlation.rs      (CorrelationId)
   |
   +-- config/                 (depends on: types, error)

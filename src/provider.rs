@@ -16,7 +16,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -95,55 +94,12 @@ pub struct CompletionConfig {
     pub temperature: Option<Temperature>,
     /// Stop sequences
     pub stop_sequences: Vec<String>,
-    /// What to do with images in tool results on providers whose tool
-    /// messages are text-only
+    /// What to do with images in tool results on providers or targets whose
+    /// tool results cannot carry images
     pub tool_image_policy: ToolImagePolicy,
 }
 
-/// How a tool-result image is sent on a wire format whose tool messages are
-/// text-only (OpenAI Chat Completions, OpenRouter, Ollama).
-///
-/// Providers that accept images inside tool results ignore the policy, with
-/// one exception: [`Error`](Self::Error) also rejects a tool-result image
-/// bound for a model without declared vision support, on any provider.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-#[non_exhaustive]
-pub enum ToolImagePolicy {
-    /// Send the tool result as text and attach its images in a synthetic
-    /// user message placed after the tool results.
-    ///
-    /// The model sees the image, but it arrives with user-role authority. A
-    /// screenshot can contain text that reads as instructions. Prefer
-    /// [`Marker`](Self::Marker) or [`Error`](Self::Error) for untrusted tools.
-    #[default]
-    Hoist,
-    /// Replace each image with a text marker. The model never sees it.
-    Marker,
-    /// Reject the request with
-    /// [`ProviderError::UnsupportedContent`].
-    ///
-    /// That applies to a history the caller built. When a session or agent
-    /// loop runs the tool itself, an image the request would reject is never
-    /// stored: the tool call is recorded as a failed call whose text says an
-    /// image was dropped, so the session stays usable. The same happens to a
-    /// URL image on a provider that takes no URLs, unless the image would
-    /// only be sent as a marker.
-    Error,
-}
-
-/// Whether a model accepts image input.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VisionSupport {
-    /// The model accepts images.
-    Supported,
-    /// The model is known not to accept images.
-    Unsupported,
-    /// Nothing is known. Text requests are unaffected; a user-message image
-    /// is rejected until support is declared.
-    #[default]
-    Undeclared,
-}
+pub use crate::types::{ToolImagePolicy, VisionSupport};
 
 impl CompletionConfig {
     /// Create with builder-style validation

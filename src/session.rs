@@ -1369,6 +1369,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn direct_complete_stream_and_session_agree_on_caller_built_tool_image_history() {
+        use crate::provider::ProviderCapabilities;
+        use crate::types::{
+            ImageMediaType, ImageSource, ToolImagePolicy, ToolResultBlock, VisionSupport,
+        };
+
+        let png = ImageSource::from_bytes(ImageMediaType::Png, b"png").unwrap();
+        let history = vec![
+            Message::user("check the screen"),
+            tool_call(&["call_1"]),
+            Message::tool_result(
+                ToolCallId::new("call_1"),
+                vec![
+                    ToolResultBlock::Text {
+                        text: "captured".to_owned(),
+                    },
+                    ToolResultBlock::Image { source: png },
+                ],
+                false,
+            ),
+        ];
+
+        for vision in [
+            VisionSupport::Supported,
+            VisionSupport::Unsupported,
+            VisionSupport::Undeclared,
+        ] {
+            for tool_result_images in [true, false] {
+                for policy in [
+                    ToolImagePolicy::Hoist,
+                    ToolImagePolicy::Marker,
+                    ToolImagePolicy::Error,
+                ] {
+                    let capabilities = ProviderCapabilities {
+                        streaming: true,
+                        tools: true,
+                        vision,
+                        image_urls: false,
+                        tool_result_images,
+                        extended_thinking: false,
+                        max_context_tokens: Some(4096),
+                    };
+                    let config = CompletionConfig::default().with_tool_image_policy(policy);
+
+                    let direct_mock = Arc::new(
+                        MockProvider::new(vec![mock_text_response("ok")])
+                            .with_capabilities(capabilities.clone()),
+                    );
+                    let direct_req = CompletionRequest {
+                        model: model(),
+                        system: Some(SystemPrompt::empty()),
+                        messages: history.clone(),
+                        tools: Vec::new(),
+                        config: config.clone(),
+                    };
+                    let direct_ctx = ProviderContext::new(
+                        CorrelationId::generate(),
+                        CancellationToken::new(),
+                        tokio_util::task::TaskTracker::new(),
+                    );
+                    let direct_res = direct_mock.complete_stream(direct_req, direct_ctx).await;
+
+                    let session_mock = Arc::new(
+                        MockProvider::new(vec![mock_text_response("ok")])
+                            .with_capabilities(capabilities),
+                    );
+                    let session = SessionBuilder::new()
+                        .provider(Arc::clone(&session_mock) as Arc<dyn Provider>)
+                        .model(model())
+                        .completion_config(config)
+                        .build()
+                        .await
+                        .unwrap();
+                    for msg in &history {
+                        session.add_message(msg.clone()).await;
+                    }
+                    let session_res = session.continue_streaming().await;
+
+                    assert_eq!(
+                        direct_res.is_ok(),
+                        session_res.is_ok(),
+                        "disagreed for vision={vision:?}, tool_result_images={tool_result_images}, policy={policy:?}"
+                    );
+                    if let (Ok(direct_handle), Ok(session_handle)) = (direct_res, session_res) {
+                        assert_eq!(direct_handle.collect().await.unwrap().text(), "ok");
+                        assert_eq!(session_handle.collect().await.unwrap().text(), "ok");
+                        assert_eq!(
+                            direct_mock.requests()[0].messages,
+                            session_mock.requests()[0].messages,
+                            "forwarded messages differed"
+                        );
+                        assert_eq!(
+                            direct_mock.requests()[0].config.tool_image_policy,
+                            session_mock.requests()[0].config.tool_image_policy,
+                            "forwarded policy differed"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn execute_tool_adds_result_to_history() {
         let session = mock_session(vec![]).build().await.unwrap();
 

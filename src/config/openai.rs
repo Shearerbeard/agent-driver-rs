@@ -3,8 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::ConfigError;
-use crate::provider::VisionSupport;
-use crate::types::{MaxTokens, Temperature};
+use crate::types::{MaxTokens, Temperature, VisionSupport};
 
 use super::common::{ApiKey, env_parse_opt, env_parse_or_default};
 

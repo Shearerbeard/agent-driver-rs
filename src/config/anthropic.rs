@@ -99,6 +99,11 @@ impl AnthropicConfig {
             }
         }
 
+        if let Some(temperature) = self.temperature {
+            self.model
+                .validate_temperature(temperature, self.thinking.is_some())?;
+        }
+
         if let Some(thinking) = &self.thinking {
             // A custom model is the caller's claim; a known one is checked.
             if matches!(self.model, AnthropicModel::WellKnown(_)) && !self.model.supports_thinking()
@@ -205,6 +210,66 @@ impl AnthropicModel {
             },
             Self::Custom(s) => s.contains("claude-opus-4") || s.contains("claude-sonnet-4"),
         }
+    }
+
+    /// Whether this known model accepts a custom (non-`1.0`) sampling
+    /// temperature under Anthropic API version `2023-06-01`.
+    ///
+    /// Claude 4.7 and later models deprecate sampling parameters: on
+    /// `2023-06-01`, `1.0` is still accepted for backwards compatibility and
+    /// any other value returns HTTP 400. Custom model IDs are not
+    /// second-guessed.
+    pub fn supports_custom_temperature(&self) -> bool {
+        match self {
+            Self::WellKnown(m) => match m {
+                WellKnownAnthropicModel::ClaudeFable5_2
+                | WellKnownAnthropicModel::ClaudeOpus5_5
+                | WellKnownAnthropicModel::ClaudeSonnet5_5
+                | WellKnownAnthropicModel::ClaudeHaiku5_5 => false,
+                WellKnownAnthropicModel::ClaudeOpus4_20250514
+                | WellKnownAnthropicModel::ClaudeSonnet4_20250514
+                | WellKnownAnthropicModel::ClaudeSonnet4_5_20250929
+                | WellKnownAnthropicModel::ClaudeHaiku3_5_20241022 => true,
+            },
+            Self::Custom(_) => true,
+        }
+    }
+
+    /// Validate a sampling temperature for this model under API version
+    /// `2023-06-01`.
+    pub fn validate_temperature(
+        &self,
+        temperature: Temperature,
+        thinking_enabled: bool,
+    ) -> Result<(), ConfigError> {
+        let value = temperature.get();
+        if value > 1.0 {
+            return Err(ConfigError::InvalidValue {
+                field: "temperature".to_owned(),
+                reason: format!("Anthropic temperature must be in 0.0..=1.0, got {value}"),
+            });
+        }
+        // `1.0` is an exact IEEE 754 value; compare bit patterns so only the
+        // exact API default passes under `2023-06-01`.
+        let is_default = value.to_bits() == 1.0_f32.to_bits();
+        if !self.supports_custom_temperature() && !is_default {
+            return Err(ConfigError::InvalidValue {
+                field: "temperature".to_owned(),
+                reason: format!(
+                    "{} does not accept temperature={value} under API version 2023-06-01; omit temperature (or unset ANTHROPIC_TEMPERATURE)",
+                    self.as_str()
+                ),
+            });
+        }
+        if thinking_enabled && !is_default {
+            return Err(ConfigError::InvalidValue {
+                field: "temperature".to_owned(),
+                reason: format!(
+                    "Anthropic rejects temperature={value} when extended thinking is enabled; omit temperature or use 1.0"
+                ),
+            });
+        }
+        Ok(())
     }
 
     /// Context window in tokens, when the model is a known one.
@@ -317,6 +382,57 @@ mod tests {
         config("claude-sonnet-4-5-20250929").validate().unwrap();
         // A custom model is not second-guessed.
         config("my-proxy-model").validate().unwrap();
+    }
+
+    #[test]
+    fn temperature_validation_enforces_2023_06_01_rules() {
+        let config = |model: &str, temp: Option<f32>, thinking: Option<u32>| AnthropicConfig {
+            api_key: ApiKey::new("offline-test-key").unwrap(),
+            model: model.parse().unwrap(),
+            max_tokens: MaxTokens::new(4096).unwrap(),
+            temperature: temp.map(|t| Temperature::new(t).unwrap()),
+            thinking: thinking.map(|b| ThinkingConfig::new(b).unwrap()),
+        };
+
+        // Temperature-free default works on all current models.
+        for id in [
+            "claude-fable-5-2",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+        ] {
+            config(id, None, None).validate().unwrap();
+            // 1.0 is still accepted under 2023-06-01 for backwards compatibility.
+            config(id, Some(1.0), None).validate().unwrap();
+            // Non-default temperatures are rejected before sending.
+            let err = config(id, Some(0.7), None).validate().unwrap_err();
+            assert!(err.to_string().contains(id), "{err}");
+            config(id, Some(0.0), None).validate().unwrap_err();
+        }
+
+        // Older models accept 0.0..=1.0 without thinking, and reject != 1.0 with thinking.
+        config("claude-sonnet-4-5-20250929", Some(0.7), None)
+            .validate()
+            .unwrap();
+        config("claude-sonnet-4-5-20250929", Some(0.7), Some(1024))
+            .validate()
+            .unwrap_err();
+        config("claude-sonnet-4-5-20250929", Some(1.0), Some(1024))
+            .validate()
+            .unwrap();
+
+        // Values above 1.0 are invalid for Anthropic on every model.
+        config("claude-sonnet-4-5-20250929", Some(1.5), None)
+            .validate()
+            .unwrap_err();
+        config("my-proxy-model", Some(1.5), None)
+            .validate()
+            .unwrap_err();
+
+        // Custom models are not second-guessed within 0.0..=1.0.
+        config("my-proxy-model", Some(0.7), None)
+            .validate()
+            .unwrap();
     }
 
     #[test]

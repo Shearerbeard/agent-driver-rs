@@ -14,7 +14,7 @@ use reqwest_eventsource::EventSource;
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
 
-use crate::config::AnthropicConfig;
+use crate::config::{AnthropicConfig, AnthropicModel};
 use crate::error::{AuthErrorKind, ProviderError, StreamError, StreamErrorKind};
 use crate::streaming::{
     CompletionMetadata, ContentBlockType, StopReason, StreamDelta, StreamEvent, StreamHandle,
@@ -311,6 +311,15 @@ impl Provider for AnthropicProvider {
                 &request.messages,
                 request.config.tool_image_policy,
             )?;
+            if let Some(temperature) = request.config.temperature {
+                let Ok(request_model) = request.model.as_str().parse::<AnthropicModel>();
+                request_model
+                    .validate_temperature(temperature, self.config.thinking.is_some())
+                    .map_err(|e| ProviderError::InvalidRequest {
+                        provider: super::ProviderKind::Anthropic,
+                        message: e.to_string(),
+                    })?;
+            }
             let body = self.build_request_body(&request);
             let headers = self.build_headers()?;
 
@@ -1110,6 +1119,52 @@ mod tests {
                 "{label}: sensitive payload leaked in observer events: {events}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn complete_stream_rejects_request_temperature_override_on_sonnet_5_5() {
+        use crate::provider::CompletionConfig;
+        use crate::types::{CorrelationId, Message, Temperature};
+        use tokio_util::sync::CancellationToken;
+        use tokio_util::task::TaskTracker;
+
+        let config: AnthropicConfig = serde_json::from_value(serde_json::json!({
+            "api_key": "offline-test-key",
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 1024
+        }))
+        .unwrap();
+        // Port 9 (discard) is never contacted: validation rejects before transport.
+        let provider = AnthropicProvider::new(config)
+            .unwrap()
+            .with_endpoint("http://127.0.0.1:9");
+
+        let mut request = CompletionRequest::new(
+            ModelId::new("claude-sonnet-5-5").unwrap(),
+            vec![Message::user("hi")],
+        );
+        request.config =
+            CompletionConfig::default().with_temperature(Temperature::new(0.7).unwrap());
+
+        let ctx = ProviderContext::new(
+            CorrelationId::generate(),
+            CancellationToken::new(),
+            TaskTracker::new(),
+        );
+        let err = provider.complete_stream(request, ctx).await.err().unwrap();
+        assert!(
+            matches!(err, ProviderError::InvalidRequest { .. }),
+            "expected InvalidRequest before transport, got {err:?}"
+        );
+        assert!(err.to_string().contains("claude-sonnet-5-5"), "{err}");
+
+        // Temperature-free default still builds a request body without a temperature key.
+        let default_req = CompletionRequest::new(
+            ModelId::new("claude-sonnet-5-5").unwrap(),
+            vec![Message::user("hi")],
+        );
+        let body = provider.build_request_body(&default_req);
+        assert!(body.get("temperature").is_none());
     }
 }
 

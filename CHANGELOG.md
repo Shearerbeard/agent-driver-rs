@@ -20,7 +20,10 @@ commit history.
 - Fixed an Ollama request that the server fails mid-stream ending as an
   empty successful reply. It is now a stream error.
 - Anthropic configuration now rejects a thinking token budget on a known
-  model that does not take one, and `max_context_tokens` follows the model.
+  model that does not take one, rejects non-default temperatures (`!= 1.0`) on
+  known Claude 5.x models (and out-of-range or thinking-incompatible
+  temperatures) in both config and per-request validation under API version
+  `2023-06-01`, and `max_context_tokens` follows the model.
   `AnthropicProvider::new` now runs that validation.
 - Added image input (ADR-0009). A user message can hold
   `ContentBlock::Image`, and a tool result can hold images through

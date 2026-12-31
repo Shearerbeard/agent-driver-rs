@@ -15,7 +15,7 @@ known gotchas.
 | Tool serializer | `ToolFormat::Claude` | `ToolFormat::OpenAi` | `ToolFormat::Claude` | `ToolFormat::OpenAi` | `ToolFormat::OpenAi` |
 | Tool stop signal | `stop_reason: "tool_use"` | `finish_reason: "tool_calls"` | `stopReason: "tool_use"` | `finish_reason: "tool_calls"` | `done_reason: "stop"` |
 | Model naming | `claude-sonnet-5-5` | `gpt-4o` | Inference profile ARN | `provider/model` (must contain `/`) | `llama3.2:3b` |
-| Temperature | 0.0-1.0 | 0.0-2.0 (not on reasoning models) | 0.0-1.0 | Varies by model | 0.0-2.0 |
+| Temperature | 0.0-1.0 on older models; omitted (or 1.0 default on `2023-06-01`) on 5.x models | 0.0-2.0 (not on reasoning models) | 0.0-1.0 | Varies by model | 0.0-2.0 |
 | Parallel tool calls | Yes | Yes | Yes | Yes | Yes |
 | Extended thinking | Retired models only (`budget_tokens`) | o1/o3/GPT-5 reasoning (`reasoning_effort`) | Via Claude models | Depends on underlying model | No |
 | Image input | Base64, URL | Base64, URL | Base64 | Base64, URL | Base64 |
@@ -102,8 +102,6 @@ context window on each request.
 ANTHROPIC_API_KEY=sk-ant-...
 ANTHROPIC_MODEL=claude-sonnet-5-5
 ANTHROPIC_MAX_TOKENS=4096
-ANTHROPIC_TEMPERATURE=0.7          # optional, 0.0-1.0
-ANTHROPIC_THINKING_BUDGET=4096     # optional, minimum 1024, must be < max_tokens
 ```
 
 **Model variants:**
@@ -124,7 +122,13 @@ token budget, which only the retired Claude 4 models accepted. The current
 models think adaptively and reject a budget, so leave it unset for them;
 adaptive thinking is tracked in ADR-0002.
 
-**Gotchas:** None specific.
+**Gotchas:**
+- **Sampling temperature on current models:** The driver pins API version
+  `2023-06-01`. On `claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`
+  and `claude-haiku-5-5`, non-default temperatures (anything other than `1.0`)
+  are rejected with HTTP 400. Leave `ANTHROPIC_TEMPERATURE` unset and omit
+  per-request `temperature` overrides for these models; the driver rejects
+  invalid combinations before sending.
 
 ---
 

@@ -1,4 +1,4 @@
-# CLAUDE.md - Project Guide for Claude Code
+# Agent guide
 
 ## Project Overview
 
@@ -13,8 +13,29 @@ environment variables, and the run/test cheat sheet. Use
 ## Architecture
 
 Use `docs/ARCHITECTURE.md` for the canonical architecture overview and module
-map. This file records agent-facing implementation rules and current priorities
-only.
+map. See [provider boundaries](docs/ARCHITECTURE.md#provider-boundaries) for
+where shared behavior belongs. This file records contribution conventions.
+
+## Contribution scope and process
+
+Start with the assigned [GitHub issue](https://github.com/Shearerbeard/agent-driver-rs/issues)
+or PR review. Check open PRs before changing shared types or provider interfaces.
+A roadmap entry or proposed ADR alone does not authorize implementation.
+
+Make design choices within the assigned scope and record architectural tradeoffs
+in the relevant ADR. Maintainers review public contracts and defaults before
+merge. Keep unrelated fixes independently reviewable and link dependencies.
+
+GitHub issues describe independently useful changes. Use
+[boardkit](https://github.com/Shearerbeard/boardkit#quick-start) for smaller
+steps and review gates when useful; don't open an issue for every test or
+implementation step. For a new Rust type surface, consult
+[rust-holes](https://github.com/Shearerbeard/rust-holes/blob/master/CONSUMING.md)
+for the type-first workflow and examples.
+
+Those process kits are optional references. No installed skill pack, private
+board or wiki is required. Keep contributor-facing scope and decisions in this
+repo or its GitHub records.
 
 ## Key Design Principles
 
@@ -168,45 +189,19 @@ Open a PR against `master`. Include what changed and why. Link relevant ADRs if 
 
 ## Architecture Decision Records
 
-Design decisions are documented in `docs/adr/`. Read these before making architectural changes.
-
-- **ADR-0001:** Tool System & MCP Integration — how tools flow through prompts, MCP negotiation (Accepted)
-- **ADR-0002:** Thinking & Reasoning Support Across Providers (Proposed)
-- **ADR-0003:** Unit Test Coverage Across Provider Branches (Proposed)
-- **ADR-0004:** Live Provider Integration Tests (Proposed)
-- **ADR-0005:** Prompt Caching Support Across Providers (Proposed)
-- **ADR-0006:** Multi-Agent Trace Composition with OpenInference (Proposed)
-- **ADR-0007:** Codex-Style Lint & Tooling Adoption (Accepted)
-- See `docs/adr/README.md` for the full index and ADR format
+Read the relevant records in [the ADR index](docs/adr/README.md) before
+architectural changes. Accepted records establish decisions; proposed records
+remain under consideration. Check the implementation and linked PRs when a
+record's premises are out of date.
 
 When proposing a significant architectural change (new subsystem, protocol integration, cross-cutting concern), write an ADR first. ADRs focus on _context and consequences_, not implementation details.
 
 ## Task Tracking
 
-- **TODO.md**: Wave-by-wave work items for the library
-- Longer-range phase mapping lives in the `agent-driver-rs-adr` board of the
-  `aura-session-docs` wiki; internal planning docs are intentionally not
-  tracked in this repo.
-- **docs/adr/README.md**: ADR index with implementation order
-
-**Current Priorities (in order):**
-
-1. **ADR-0002** (Wave 1): Fix thinking/reasoning — signature loss (multi-turn broken), Bedrock thinking, Anthropic adaptive mode, OpenAI dead config
-2. **ADR-0003** (Wave 2): Unit test coverage — Bedrock parse (3 tests, tool-use paths only), SSE adapter (0 tests), OpenAI convert_messages (1 test)
-3. **ADR-0004** (Wave 3): Live integration tests — parameterized `tests/live_provider.rs`, Ollama + Bedrock P0
-4. **ADR-0005** (Wave 4): Prompt caching support — `PromptCacheConfig`, `TokenUsage` cache fields, provider headers
-5. **ADR-0006** (Wave 5): Multi-agent trace composition — `AgentTopology` enum, W3C context propagation, `graph.node.*` spans
-6. **ADR-0007** (parallel): Codex-style lint/tooling — continue deferred items (`thiserror` 2 done, Dylint and stricter lint waves remain)
-
-**Completed:**
-
-- Toolchain modernization — MSRV 1.91.1, edition 2024, `rust-toolchain.toml` pinning stable
-- Dependency modernization — `async-openai` 0.41, AWS SDK 1.135, `thiserror` 2, `backoff` removed, OTel 0.32; cargo-deny exceptions 6 → 0
-- OTel/Phoenix integration — OpenInference-compliant spans (AGENT/CHAIN/TOOL), 7 conformance tests
-- Phoenix: self-hosted, set via `PHOENIX_ENDPOINT` (port 4317 OTLP, port 6006 UI)
-- `PHOENIX_ENDPOINT=http://your-phoenix-host:4317`
-- ADR-0001: Tool System & MCP Integration (Accepted)
-- ADR-0002 through ADR-0007: All written and reviewed
+Use [GitHub issues](https://github.com/Shearerbeard/agent-driver-rs/issues) and
+PR reviews for assigned work. [TODO.md](TODO.md) is the broader roadmap;
+[CHANGELOG.md](CHANGELOG.md) records shipped behavior. Check merged work before
+treating an older roadmap item as an outstanding defect.
 
 ## Gotchas
 

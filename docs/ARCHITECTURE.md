@@ -3,12 +3,32 @@
 This document describes the internal architecture of `agent-driver-rs`: how modules
 depend on each other, how data flows through the system, and how concurrency is managed.
 
+## Provider boundaries
+
+Keep provider-specific configuration and request validation in the driver so
+applications don't implement the same provider rules twice. Direct
+`Provider::complete_stream` callers must not need `Session` or `AgentLoop` to
+get those checks.
+
+Session history stays provider-neutral. Wire-format conversion and replay
+rules belong in provider implementations. A transport's ability to represent
+content is distinct from the addressed model's support for it; document any
+assumptions rather than inferring new capabilities from custom model names.
+
+Applications own orchestration and tool-execution policy. Keep those choices
+separate from transport behavior. Prefer shared behavior that lets callers
+remove provider workarounds over abstractions used by only one application.
+
+Place new shared identity and capability vocabulary below provider
+implementations, so configuration can use it without importing implementation
+details. Preserve public import paths when moving existing types.
+
 ## Module Dependency Flow
 
 ```
 lib.rs
   |
-  +-- error.rs                (no deps -- define first!)
+  +-- error.rs                (error types; uses provider/type vocabulary)
   |
   +-- types/                  (depends on: error)
   |   +-- model.rs            (ModelId, MaxTokens, Temperature)
@@ -70,9 +90,11 @@ lib.rs
       +-- driver.rs           (AgentLoop, AgentOutcome)
 ```
 
-**Key rule:** `error.rs` has no dependencies and must be defined first. Everything
-else depends on it (directly or transitively). The dependency graph is strictly
-acyclic -- lower layers never import from higher layers.
+The map shows primary responsibilities, not an enforced acyclic graph.
+`error.rs` and `config/provider.rs` currently import `provider::ProviderKind`;
+errors also reference domain types. Avoid extending those dependencies when
+introducing shared vocabulary. Moving existing types is a separate change,
+not a prerequisite for every provider fix.
 
 ## Data Flow: Message to Response
 

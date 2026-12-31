@@ -25,4 +25,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Check public feature set
-        run: cargo check --features "$PUBLIC_FEATURES"
+        run: cargo check --locked --features "$PUBLIC_FEATURES"
+
+      - name: Run offline tests
+        run: cargo test --locked --all-features

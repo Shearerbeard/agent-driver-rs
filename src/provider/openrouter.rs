@@ -1477,6 +1477,59 @@ mod tests {
     }
 
     #[test]
+    fn hoisting_a_tool_image_keeps_reasoning_details_on_the_assistant_turn() {
+        use crate::types::{
+            ImageMediaType, ImageSource, Message, Role, ToolCallId, ToolResultBlock,
+        };
+
+        let details = serde_json::json!([
+            {"type": "reasoning.text", "text": "PLAN", "index": 0},
+            {"type": "reasoning.encrypted", "data": "opaque", "index": 1}
+        ]);
+        let history = vec![
+            Message::new(
+                Role::Assistant,
+                vec![
+                    ContentBlock::OpenRouterReasoningDetails {
+                        details: details.as_array().unwrap().clone(),
+                    },
+                    ContentBlock::ToolUse {
+                        id: ToolCallId::new("call_1"),
+                        name: ToolName::new("screenshot").unwrap(),
+                        input: serde_json::json!({}),
+                    },
+                ],
+            ),
+            Message::tool_result(
+                ToolCallId::new("call_1"),
+                vec![ToolResultBlock::Image {
+                    source: ImageSource::from_bytes(ImageMediaType::Png, b"hello").unwrap(),
+                }],
+                false,
+            ),
+        ];
+
+        let body = fixture_provider().build_request_body(&CompletionRequest::new(
+            ModelId::new("test/model").unwrap(),
+            history,
+        ));
+        let messages = body["messages"].as_array().unwrap();
+
+        // Assistant turn with its details, the tool message, then the hoist.
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0]["role"], "assistant");
+        assert_eq!(messages[0]["reasoning_details"], details);
+        assert_eq!(messages[0]["tool_calls"][0]["id"], "call_1");
+        assert_eq!(messages[1]["role"], "tool");
+        assert_eq!(messages[2]["role"], "user");
+        assert_eq!(
+            messages[2]["content"][2]["image_url"]["url"],
+            "data:image/png;base64,aGVsbG8="
+        );
+        assert!(messages[2].get("reasoning_details").is_none());
+    }
+
+    #[test]
     fn every_result_in_a_tool_message_gets_its_own_tool_message() {
         use crate::types::{
             ImageMediaType, ImageSource, Message, Role, ToolCallId, ToolResultBlock,

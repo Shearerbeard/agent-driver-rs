@@ -38,10 +38,12 @@ pub struct SessionConfig {
     pub completion_config: CompletionConfig,
     /// Maximum messages to retain in history (None = unlimited).
     ///
-    /// An assistant tool call and its results are trimmed together. A tool
-    /// turn that straddles the limit is dropped whole, so the history can hold
-    /// fewer messages than this (far fewer after a large parallel tool run).
-    /// It holds more while the newest tool turn alone is larger than the limit.
+    /// An assistant tool call and its results (including any interleaved
+    /// system messages before the next user or assistant turn) are trimmed
+    /// together. A closed tool turn that straddles the limit is dropped whole,
+    /// so the history can hold fewer messages than this (far fewer after a
+    /// large parallel tool run). It holds more while the newest open tool turn
+    /// alone is larger than the limit.
     pub max_history_messages: Option<usize>,
     /// Timeout for provider requests
     pub request_timeout: Option<std::time::Duration>,
@@ -450,30 +452,66 @@ impl std::fmt::Debug for Session {
     }
 }
 
+/// Whether a message role ends a preceding assistant tool-call turn.
+///
+/// Matches the hoisting pass in `provider::tool_image_hoist`: tool results and
+/// interleaved system messages belong to the open tool turn until the next
+/// assistant or user message.
+fn ends_tool_turn(role: Role) -> bool {
+    match role {
+        Role::Assistant | Role::User => true,
+        Role::Tool | Role::System => false,
+    }
+}
+
 /// Number of leading messages to drop so the history fits `max` messages.
 ///
-/// An assistant tool-call message and the tool results that answer it are one
-/// unit: the kept history never starts with a tool result whose call was
-/// dropped. The cut therefore moves past any tool results at the boundary,
-/// which can keep fewer than `max` messages. When everything after the
-/// boundary is tool results of the newest tool call, that whole turn is kept
-/// instead, which can keep more than `max`.
+/// An assistant tool-call message and the tool results (including any
+/// interleaved system messages) that answer it are one unit: the kept history
+/// never starts with a tool result whose call was dropped. When a cut lands
+/// inside a closed tool turn, the whole turn is dropped, which can keep fewer
+/// than `max` messages. When it lands inside the newest open tool turn (no
+/// later user or assistant message yet), that whole turn is kept instead,
+/// which can keep more than `max` until a later user or assistant turn closes
+/// it.
 fn history_trim_point(msgs: &[Message], max: usize) -> usize {
     let Some(excess) = msgs.len().checked_sub(max).filter(|&n| n > 0) else {
         return 0;
     };
-    let kept_tool_results = msgs[excess..]
-        .iter()
-        .take_while(|m| m.role == Role::Tool)
-        .count();
-    let cut = excess + kept_tool_results;
-    if cut < msgs.len() {
-        return cut;
+
+    // If the naive cut would start on orphaned tool results with no owning
+    // assistant tool call, advance past them unless nothing else would remain.
+    let skip_leading_tools = || {
+        let orphans = msgs[excess..]
+            .iter()
+            .take_while(|m| m.role == Role::Tool)
+            .count();
+        if excess + orphans < msgs.len() {
+            excess + orphans
+        } else {
+            excess
+        }
+    };
+
+    let Some(turn_start) = msgs[..excess].iter().rposition(|m| ends_tool_turn(m.role)) else {
+        return skip_leading_tools();
+    };
+
+    if msgs[turn_start].role != Role::Assistant || msgs[turn_start].tool_uses().is_empty() {
+        return skip_leading_tools();
     }
-    // Only results of the newest turn remain: keep the turn from its call on.
-    match msgs[..excess].iter().rposition(|m| m.role != Role::Tool) {
-        Some(call) if !msgs[call].tool_uses().is_empty() => call,
-        _ => excess,
+
+    let turn_end = msgs[excess..]
+        .iter()
+        .position(|m| ends_tool_turn(m.role))
+        .map_or(msgs.len(), |offset| excess + offset);
+
+    if turn_end == msgs.len() {
+        // Still an open turn: keep it whole even if it exceeds `max`.
+        turn_start
+    } else {
+        // A later user or assistant turn allows dropping this turn as a unit.
+        turn_end
     }
 }
 
@@ -882,6 +920,122 @@ mod tests {
         )
         .await;
         assert_eq!(roles, vec![Role::Assistant, Role::Tool, Role::Assistant]);
+    }
+
+    fn tool_call_ids(message: &Message) -> Vec<&str> {
+        message
+            .tool_uses()
+            .into_iter()
+            .map(|(id, _, _)| id.as_str())
+            .collect()
+    }
+
+    fn tool_result_ids(message: &Message) -> Vec<&str> {
+        message
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.as_str()),
+                ContentBlock::Text { .. }
+                | ContentBlock::Thinking { .. }
+                | ContentBlock::SignedThinking { .. }
+                | ContentBlock::RedactedThinking { .. }
+                | ContentBlock::OpaqueReasoning { .. }
+                | ContentBlock::OpenRouterReasoningDetails { .. }
+                | ContentBlock::EncryptedReasoning { .. }
+                | ContentBlock::ToolUse { .. }
+                | ContentBlock::Image { .. } => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn trimming_keeps_open_tool_turn_across_system_message_and_trims_as_unit() {
+        let session = mock_session(vec![]).max_history(3).build().await.unwrap();
+        session.add_message(tool_call(&["a", "b"])).await;
+        session.add_message(tool_result("a")).await;
+        session
+            .add_message(Message::new(
+                Role::System,
+                vec![ContentBlock::text("instruction")],
+            ))
+            .await;
+        session.add_message(tool_result("b")).await;
+
+        let kept = session.messages().await;
+        let roles: Vec<Role> = kept.iter().map(|m| m.role).collect();
+        assert_eq!(
+            roles,
+            vec![Role::Assistant, Role::Tool, Role::System, Role::Tool]
+        );
+        assert_eq!(tool_call_ids(&kept[0]), vec!["a", "b"]);
+        assert_eq!(tool_result_ids(&kept[1]), vec!["a"]);
+        assert_eq!(kept[2].text(), "instruction");
+        assert_eq!(tool_result_ids(&kept[3]), vec!["b"]);
+
+        // Once a later assistant turn arrives, the whole tool turn trims as a unit.
+        session.add_message(Message::assistant("done")).await;
+        let after_assistant = session.messages().await;
+        assert_eq!(after_assistant.len(), 1);
+        assert_eq!(after_assistant[0].role, Role::Assistant);
+        assert_eq!(after_assistant[0].text(), "done");
+        assert!(tool_call_ids(&after_assistant[0]).is_empty());
+        assert!(tool_result_ids(&after_assistant[0]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn trimming_drops_tool_turn_with_system_message_when_user_turn_follows() {
+        let session = mock_session(vec![]).max_history(2).build().await.unwrap();
+        session.add_message(tool_call(&["a", "b"])).await;
+        session.add_message(tool_result("a")).await;
+        session
+            .add_message(Message::new(
+                Role::System,
+                vec![ContentBlock::text("instruction")],
+            ))
+            .await;
+
+        // Still open after the system message: keep the turn whole even above max_history(2).
+        let mid = session.messages().await;
+        assert_eq!(
+            mid.iter().map(|m| m.role).collect::<Vec<_>>(),
+            vec![Role::Assistant, Role::Tool, Role::System]
+        );
+        assert_eq!(tool_call_ids(&mid[0]), vec!["a", "b"]);
+        assert_eq!(tool_result_ids(&mid[1]), vec!["a"]);
+
+        session.add_message(tool_result("b")).await;
+        let open = session.messages().await;
+        assert_eq!(
+            open.iter().map(|m| m.role).collect::<Vec<_>>(),
+            vec![Role::Assistant, Role::Tool, Role::System, Role::Tool]
+        );
+        assert_eq!(tool_call_ids(&open[0]), vec!["a", "b"]);
+        assert_eq!(tool_result_ids(&open[1]), vec!["a"]);
+        assert_eq!(tool_result_ids(&open[3]), vec!["b"]);
+
+        // A later user turn closes the open turn and trims it as a unit.
+        session.add_message(Message::user("next")).await;
+        let closed = session.messages().await;
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].role, Role::User);
+        assert_eq!(closed[0].text(), "next");
+    }
+
+    #[tokio::test]
+    async fn trimming_skips_late_orphan_tool_result_at_boundary() {
+        let session = mock_session(vec![]).max_history(2).build().await.unwrap();
+        session.add_message(tool_call(&["a", "b"])).await;
+        session.add_message(tool_result("a")).await;
+        session.add_message(Message::user("wait")).await;
+        // Late result arrives after the turn was closed and trimmed.
+        session.add_message(tool_result("b")).await;
+        session.add_message(Message::assistant("done")).await;
+
+        let kept = session.messages().await;
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].role, Role::Assistant);
+        assert_eq!(kept[0].text(), "done");
     }
 
     #[tokio::test]

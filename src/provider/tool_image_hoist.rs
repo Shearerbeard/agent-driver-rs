@@ -71,15 +71,18 @@ pub(crate) fn tool_images_for_text_only_tools(
             // the conversation, and a user message placed before it would
             // then sit between two tool messages.
             Role::System => out.push(message.clone()),
-            Role::Assistant | Role::User => {
+            Role::Assistant => {
                 out.extend(std::mem::take(&mut run).into_user_message());
-                if message.role == Role::Assistant {
-                    tool_names = message
-                        .tool_uses()
-                        .into_iter()
-                        .map(|(id, name, _)| (id, name))
-                        .collect();
-                }
+                tool_names = message
+                    .tool_uses()
+                    .into_iter()
+                    .map(|(id, name, _)| (id, name))
+                    .collect();
+                out.push(message.clone());
+            }
+            Role::User => {
+                out.extend(std::mem::take(&mut run).into_user_message());
+                tool_names.clear();
                 out.push(message.clone());
             }
         }
@@ -509,7 +512,7 @@ mod tests {
     #[test]
     fn system_message_inside_a_run_does_not_split_it() {
         let history = [
-            tool_call(&[("a", "shot"), ("b", "shot")]),
+            tool_call(&[("a", "shot"), ("b", "plot")]),
             image_result("a", vec![image_block(b"one")]),
             Message::new(Role::System, vec![ContentBlock::text("note")]),
             image_result("b", vec![image_block(b"two")]),
@@ -527,7 +530,39 @@ mod tests {
                 Role::User
             ]
         );
+        assert_eq!(
+            texts(&sent[4])[1..],
+            [
+                "Image 1: output of tool `shot` (call `a`)",
+                "Image 2: output of tool `plot` (call `b`)",
+            ]
+        );
         assert_eq!(images(&sent[4]).len(), 2);
+    }
+
+    #[test]
+    fn user_message_clears_remembered_tool_names() {
+        let history = [
+            tool_call(&[("a", "screenshot")]),
+            Message::tool_result(ToolCallId::new("a"), "done", false),
+            Message::user("next question"),
+            image_result("a", vec![image_block(b"one")]),
+        ];
+
+        let sent = hoist(&history);
+
+        assert_eq!(
+            sent.iter().map(|m| m.role).collect::<Vec<_>>(),
+            [
+                Role::Assistant,
+                Role::Tool,
+                Role::User,
+                Role::Tool,
+                Role::User
+            ]
+        );
+        assert_eq!(texts(&sent[4])[1..], ["Image 1: tool output"]);
+        assert_eq!(images(&sent[4]), [&image(b"one")]);
     }
 
     #[test]

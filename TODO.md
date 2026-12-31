@@ -44,7 +44,7 @@ five providers, tool and MCP image results, message-taking entry points, and
 - [ ] Decide how each provider should send `ToolResult::blocks(vec![])`.
 - [ ] Keep the response body when an SSE endpoint answers 200 with a
       non-stream content type (`EventSourceError::InvalidContentType`).
-- [ ] Hoist pre-pass: clear remembered tool names at a user message, so an
+- [x] Hoist pre-pass: clear remembered tool names at a user message, so an
       orphaned tool message cannot take names from an earlier turn.
 - [ ] OpenAI Chat reasoning replay serializes `messages` twice per request.
 - [ ] Pruning policy for old images in history (ADR-0009 open question).

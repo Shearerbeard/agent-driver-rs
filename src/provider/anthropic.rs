@@ -137,8 +137,7 @@ impl AnthropicProvider {
         // Add messages. A message whose blocks all drop in serialization
         // (e.g. an OpenAI encrypted-reasoning-only assistant turn) is
         // omitted: the API rejects empty content arrays.
-        let tool_images =
-            tool_image_handling(&self.info.capabilities, request.config.tool_image_policy);
+        let tool_images = tool_image_handling(&self.info, request.config.tool_image_policy);
         let messages: Vec<JsonValue> = request
             .messages
             .iter()

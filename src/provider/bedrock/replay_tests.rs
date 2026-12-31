@@ -229,19 +229,83 @@ mod tests {
 
     #[test]
     fn image_capabilities() {
-        let capabilities = provider(
-            bedrock_config(BedrockModel::ClaudeSonnet4_6, None),
-            "http://127.0.0.1:9",
-        )
-        .info()
-        .capabilities
-        .clone();
-        assert_eq!(
-            capabilities.vision,
-            crate::provider::VisionSupport::Supported
+        let caps = |config: BedrockConfig| {
+            provider(config, "http://127.0.0.1:9")
+                .info()
+                .capabilities
+                .clone()
+        };
+
+        // Vision-capable Claude target supports native tool-result images.
+        let claude = caps(bedrock_config(BedrockModel::ClaudeSonnet4_6, None));
+        assert_eq!(claude.vision, crate::types::VisionSupport::Supported);
+        assert!(!claude.image_urls);
+        assert!(claude.tool_result_images);
+
+        // Claude 3.5 Haiku is text-only on Bedrock.
+        let haiku35 = caps(bedrock_config(BedrockModel::ClaudeHaiku3_5, None));
+        assert_eq!(haiku35.vision, crate::types::VisionSupport::Unsupported);
+        assert!(!haiku35.image_urls);
+        assert!(!haiku35.tool_result_images);
+
+        // Non-Claude target (e.g. Kimi K3) does not report native tool-result images.
+        let kimi = caps(bedrock_config(
+            BedrockModel::Custom(KIMI_MODEL_ID.to_owned()),
+            None,
+        ));
+        assert_eq!(kimi.vision, crate::types::VisionSupport::Supported);
+        assert!(!kimi.image_urls);
+        assert!(!kimi.tool_result_images);
+
+        // System inference profile ARN overrides configured Claude model.
+        let mut sys_k3 = bedrock_config(BedrockModel::ClaudeSonnet4_6, None);
+        sys_k3.inference_profile = Some(SYSTEM_K3_PROFILE_ARN.to_owned());
+        assert!(!caps(sys_k3).tool_result_images);
+
+        // Opaque application profile ARN falls back to the configured model.
+        let mut app_claude = bedrock_config(BedrockModel::ClaudeSonnet4_6, None);
+        app_claude.inference_profile = Some(APPLICATION_PROFILE.to_owned());
+        assert!(caps(app_claude).tool_result_images);
+
+        let mut app_k3 = bedrock_config(BedrockModel::Custom(KIMI_MODEL_ID.to_owned()), None);
+        app_k3.inference_profile = Some(APPLICATION_PROFILE.to_owned());
+        assert!(!caps(app_k3).tool_result_images);
+
+        // Foundation-model ARNs unwrap to their underlying model ID.
+        let mut fm_claude = bedrock_config(BedrockModel::Custom("unused".to_owned()), None);
+        fm_claude.inference_profile = Some(
+            "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-sonnet-4-5-20250929-v1:0"
+                .to_owned(),
         );
-        assert!(!capabilities.image_urls);
-        assert!(capabilities.tool_result_images);
+        assert!(caps(fm_claude).tool_result_images);
+
+        let mut fm_haiku35 = bedrock_config(BedrockModel::Custom("unused".to_owned()), None);
+        fm_haiku35.inference_profile = Some(
+            "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-3-5-haiku-20241022-v1:0"
+                .to_owned(),
+        );
+        let fm_haiku35_caps = caps(fm_haiku35);
+        assert_eq!(
+            fm_haiku35_caps.vision,
+            crate::types::VisionSupport::Unsupported
+        );
+        assert!(!fm_haiku35_caps.tool_result_images);
+
+        // Newer cross-region prefixes (e.g. jp.) resolve like us./eu./apac./global.
+        let jp_claude = caps(bedrock_config(
+            BedrockModel::Custom("jp.anthropic.claude-sonnet-4-6".to_owned()),
+            None,
+        ));
+        assert!(jp_claude.tool_result_images);
+
+        // Unrecognized opaque ARNs (such as provisioned-model ARNs) fall back
+        // to the configured model.
+        let mut provisioned = bedrock_config(BedrockModel::ClaudeSonnet4_6, None);
+        provisioned.inference_profile = Some(
+            "arn:aws:bedrock:us-east-1:123456789012:provisioned-model/my-claude-throughput"
+                .to_owned(),
+        );
+        assert!(caps(provisioned).tool_result_images);
     }
 
     #[tokio::test]
@@ -423,7 +487,13 @@ mod tests {
         );
         reloaded.push(Message::user("Followup question."));
 
-        let next = convert_messages(&reloaded, true, ReasoningTarget::Legacy).unwrap();
+        let next = convert_messages(
+            &reloaded,
+            true,
+            ReasoningTarget::Legacy,
+            super::super::ToolImageHandling::Native,
+        )
+        .unwrap();
         assert_eq!(next.len(), 3, "history plus followup must stay three turns");
         assert_eq!(next[1].role(), &BedrockConversationRole::Assistant);
         assert_eq!(
@@ -864,5 +934,215 @@ mod tests {
             captured.body["additionalModelRequestFields"]["thinking"]["budget_tokens"],
             2048,
         );
+    }
+
+    fn tool_image_history() -> Vec<Message> {
+        use crate::types::{ImageMediaType, ImageSource, ToolCallId, ToolName, ToolResultBlock};
+
+        let png = ImageSource::from_bytes(ImageMediaType::Png, b"png-bytes").unwrap();
+        vec![
+            Message::user("check the screen"),
+            Message::new(
+                Role::Assistant,
+                vec![ContentBlock::ToolUse {
+                    id: ToolCallId::new("a"),
+                    name: ToolName::new("screenshot").unwrap(),
+                    input: serde_json::json!({}),
+                }],
+            ),
+            Message::tool_result(
+                ToolCallId::new("a"),
+                vec![
+                    ToolResultBlock::Text {
+                        text: "captured".to_owned(),
+                    },
+                    ToolResultBlock::Image { source: png },
+                ],
+                false,
+            ),
+        ]
+    }
+
+    async fn capture_bedrock_wire(
+        config: BedrockConfig,
+        history: Vec<Message>,
+        policy: crate::types::ToolImagePolicy,
+    ) -> CapturedRequest {
+        use crate::provider::CompletionConfig;
+
+        let server = loopback().await;
+        let provider = provider(config, &server.endpoint);
+        let request = CompletionRequest::new(ModelId::new("placeholder").unwrap(), history)
+            .with_config(CompletionConfig::default().with_tool_image_policy(policy));
+        let context = ProviderContext::new(
+            CorrelationId::generate(),
+            CancellationToken::new(),
+            TaskTracker::new(),
+        );
+        let result = provider.complete_stream(request, context).await;
+        assert!(
+            result.is_err(),
+            "the loopback 400 must fail after the request is built"
+        );
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        requests[0].clone()
+    }
+
+    #[tokio::test]
+    async fn claude_bedrock_target_sends_native_tool_result_image() {
+        use crate::types::ToolImagePolicy;
+
+        let captured = capture_bedrock_wire(
+            bedrock_config(BedrockModel::ClaudeSonnet4_6, None),
+            tool_image_history(),
+            ToolImagePolicy::Hoist,
+        )
+        .await;
+
+        let turn = &captured.body["messages"][2];
+        assert_eq!(turn["role"], "user");
+        let content = turn["content"].as_array().unwrap();
+        assert_eq!(content.len(), 1, "Claude keeps image inside toolResult");
+        let tool_content = content[0]["toolResult"]["content"].as_array().unwrap();
+        assert_eq!(tool_content[0]["text"], "captured");
+        assert_eq!(tool_content[1]["image"]["format"], "png");
+    }
+
+    #[tokio::test]
+    async fn non_claude_bedrock_target_degrades_hoist_to_marker_without_mixing_turn_blocks() {
+        use crate::types::ToolImagePolicy;
+
+        let captured = capture_bedrock_wire(
+            bedrock_config(BedrockModel::Custom(KIMI_MODEL_ID.to_owned()), None),
+            tool_image_history(),
+            ToolImagePolicy::Hoist,
+        )
+        .await;
+
+        let turn = &captured.body["messages"][2];
+        assert_eq!(turn["role"], "user");
+        let content = turn["content"].as_array().unwrap();
+        assert_eq!(
+            content.len(),
+            1,
+            "non-Claude Bedrock must not mix conversation blocks with toolResult: {content:?}"
+        );
+        assert_eq!(
+            content[0]["toolResult"]["content"],
+            serde_json::json!([{"text": "captured\n[image: image/png, 9 bytes]"}])
+        );
+    }
+
+    #[tokio::test]
+    async fn non_claude_bedrock_target_respects_marker_and_error_policies() {
+        use crate::error::ProviderError;
+        use crate::provider::CompletionConfig;
+        use crate::types::ToolImagePolicy;
+
+        let kimi = || bedrock_config(BedrockModel::Custom(KIMI_MODEL_ID.to_owned()), None);
+
+        // Marker: text summary only, no image anywhere on the wire.
+        let captured =
+            capture_bedrock_wire(kimi(), tool_image_history(), ToolImagePolicy::Marker).await;
+        let turn = &captured.body["messages"][2];
+        let content = turn["content"].as_array().unwrap();
+        assert_eq!(content.len(), 1);
+        assert_eq!(
+            content[0]["toolResult"]["content"],
+            serde_json::json!([{"text": "captured\n[image: image/png, 9 bytes]"}])
+        );
+
+        // Error: rejected before transport (port 9 is never contacted).
+        let p = provider(kimi(), "http://127.0.0.1:9");
+        let req =
+            CompletionRequest::new(ModelId::new("placeholder").unwrap(), tool_image_history())
+                .with_config(
+                    CompletionConfig::default().with_tool_image_policy(ToolImagePolicy::Error),
+                );
+        let ctx = ProviderContext::new(
+            CorrelationId::generate(),
+            CancellationToken::new(),
+            TaskTracker::new(),
+        );
+        let err = p.complete_stream(req, ctx).await.err().unwrap();
+        assert!(
+            matches!(err, ProviderError::UnsupportedContent { .. }),
+            "expected UnsupportedContent, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bedrock_direct_complete_stream_and_session_agree_on_wire_and_validation() {
+        use crate::error::{ProviderError, SessionError};
+        use crate::provider::CompletionConfig;
+        use crate::session::SessionBuilder;
+        use crate::types::ToolImagePolicy;
+
+        let kimi = || bedrock_config(BedrockModel::Custom(KIMI_MODEL_ID.to_owned()), None);
+
+        // Hoist and Marker: wire JSON matches identically between direct provider and Session.
+        for policy in [ToolImagePolicy::Hoist, ToolImagePolicy::Marker] {
+            let direct = capture_bedrock_wire(kimi(), tool_image_history(), policy).await;
+
+            let server = loopback().await;
+            let session = SessionBuilder::new()
+                .with_provider(provider(kimi(), &server.endpoint))
+                .model(ModelId::new("placeholder").unwrap())
+                .completion_config(CompletionConfig::default().with_tool_image_policy(policy))
+                .build()
+                .await
+                .unwrap();
+            for msg in tool_image_history() {
+                session.add_message(msg).await;
+            }
+            assert!(session.continue_streaming().await.is_err());
+            let session_captured = server.requests.lock().unwrap()[0].clone();
+
+            assert_eq!(
+                direct.body["messages"], session_captured.body["messages"],
+                "wire messages diverged for policy {policy:?}"
+            );
+        }
+
+        // Error: both reject with UnsupportedContent before touching the network.
+        let p = provider(kimi(), "http://127.0.0.1:9");
+        let direct_err = p
+            .complete_stream(
+                CompletionRequest::new(ModelId::new("placeholder").unwrap(), tool_image_history())
+                    .with_config(
+                        CompletionConfig::default().with_tool_image_policy(ToolImagePolicy::Error),
+                    ),
+                ProviderContext::new(
+                    CorrelationId::generate(),
+                    CancellationToken::new(),
+                    TaskTracker::new(),
+                ),
+            )
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(
+            direct_err,
+            ProviderError::UnsupportedContent { .. }
+        ));
+
+        let session = SessionBuilder::new()
+            .with_provider(provider(kimi(), "http://127.0.0.1:9"))
+            .model(ModelId::new("placeholder").unwrap())
+            .completion_config(
+                CompletionConfig::default().with_tool_image_policy(ToolImagePolicy::Error),
+            )
+            .build()
+            .await
+            .unwrap();
+        for msg in tool_image_history() {
+            session.add_message(msg).await;
+        }
+        let session_err = session.continue_streaming().await.err().unwrap();
+        assert!(matches!(
+            session_err,
+            SessionError::Provider(ProviderError::UnsupportedContent { .. })
+        ));
     }
 }

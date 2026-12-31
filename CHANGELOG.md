@@ -24,11 +24,15 @@ commit history.
   `ContentBlock::Image`, and a tool result can hold images through
   `ToolResultContent::Blocks`. An `ImageSource` is validated base64 data or
   an `http`/`https` URL; Bedrock and Ollama take base64 only. Anthropic,
-  Bedrock and OpenAI Responses send tool-result images inside the tool
-  result. OpenAI Chat, OpenRouter and Ollama have text-only tool messages, so
-  `CompletionConfig::tool_image_policy` decides: `Hoist` (default) attaches
-  the images in a synthetic user message after the tool results, `Marker`
-  replaces them with text, `Error` rejects the request. Requests are
+  vision-capable Claude Bedrock targets, and OpenAI Responses send
+  tool-result images inside the tool result. OpenAI Chat, OpenRouter and
+  Ollama have text-only tool messages, so `CompletionConfig::tool_image_policy`
+  decides: `Hoist` (default) attaches the images in a synthetic user message
+  after the tool results, `Marker` replaces them with text, `Error` rejects
+  the request. Non-Claude Bedrock targets report `tool_result_images: false`
+  and degrade `Hoist` to `Marker` (rejecting under `Error`) until a live
+  Bedrock hoisting shape is confirmed, and text-only `claude-3-5-haiku` on
+  Bedrock reports `VisionSupport::Unsupported`. Requests are
   validated before sending and fail with `ProviderError::UnsupportedContent`.
   A custom OpenAI model must declare vision with `OPENAI_CUSTOM_VISION` or
   `CustomModelCapabilities::with_vision` before it is sent a user image.

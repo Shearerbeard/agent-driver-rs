@@ -141,7 +141,7 @@ impl OpenRouterProvider {
         // tool-result images follow the request's policy.
         let outbound = tool_images_for_text_only_tools(
             &request.messages,
-            tool_image_handling(&self.info.capabilities, request.config.tool_image_policy),
+            tool_image_handling(&self.info, request.config.tool_image_policy),
             CallIdLabels::Include,
         );
         for msg in outbound.iter() {

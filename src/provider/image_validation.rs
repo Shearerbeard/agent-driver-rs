@@ -6,7 +6,7 @@
 use crate::error::ProviderError;
 use crate::types::{ContentBlock, ImageSource, Message, Role};
 
-use super::{ProviderCapabilities, ProviderInfo, ToolImagePolicy, VisionSupport};
+use super::{ProviderInfo, ProviderKind, ToolImagePolicy, VisionSupport};
 
 /// What a provider does with an image found inside a tool result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,15 +21,22 @@ pub(crate) enum ToolImageHandling {
     Reject,
 }
 
-/// Decide how tool-result images are handled for these capabilities.
+/// Decide how tool-result images are handled for this provider and policy.
 ///
 /// A model without declared vision support never receives a tool-result
 /// image: the model chose the tool, so the image degrades to a marker rather
 /// than ending an agent loop, unless the caller asked for an error.
+///
+/// Non-native Bedrock targets also degrade `Hoist` to `Marker`: Bedrock
+/// Converse forbids consecutive `user` turns and rejects mixing conversation
+/// blocks with `toolResult` blocks on several non-Claude model families, so
+/// Bedrock does not hoist tool images until a safe wire shape is confirmed
+/// live.
 pub(crate) fn tool_image_handling(
-    capabilities: &ProviderCapabilities,
+    info: &ProviderInfo,
     policy: ToolImagePolicy,
 ) -> ToolImageHandling {
+    let capabilities = &info.capabilities;
     let sees_images = capabilities.vision == VisionSupport::Supported;
     if sees_images && capabilities.tool_result_images {
         return ToolImageHandling::Native;
@@ -37,7 +44,9 @@ pub(crate) fn tool_image_handling(
     match policy {
         ToolImagePolicy::Error => ToolImageHandling::Reject,
         ToolImagePolicy::Marker => ToolImageHandling::Marker,
-        ToolImagePolicy::Hoist if sees_images => ToolImageHandling::Hoist,
+        ToolImagePolicy::Hoist if sees_images && info.kind != ProviderKind::Bedrock => {
+            ToolImageHandling::Hoist
+        }
         ToolImagePolicy::Hoist => ToolImageHandling::Marker,
     }
 }
@@ -114,7 +123,7 @@ pub fn validate_image_content(
                             message.role
                         )));
                     }
-                    match tool_image_handling(capabilities, policy) {
+                    match tool_image_handling(info, policy) {
                         ToolImageHandling::Reject => {
                             return Err(unsupported(
                                 "a tool result contains an image, which the tool image policy rejects for this provider and model".to_owned(),
@@ -176,6 +185,7 @@ mod tests {
     use crate::types::{ImageMediaType, ToolCallId, ToolResultBlock};
 
     fn info(vision: VisionSupport, image_urls: bool, tool_result_images: bool) -> ProviderInfo {
+        use super::super::ProviderCapabilities;
         ProviderInfo {
             kind: ProviderKind::OpenAi,
             name: "test",
@@ -348,13 +358,42 @@ mod tests {
             (VisionSupport::Undeclared, false, Policy::Error, Reject),
         ];
         for (vision, tool_result_images, policy, expected) in cases {
-            let capabilities = info(vision, true, tool_result_images).capabilities;
+            let provider = info(vision, true, tool_result_images);
             assert_eq!(
-                tool_image_handling(&capabilities, policy),
+                tool_image_handling(&provider, policy),
                 expected,
                 "{vision:?}, tool_result_images={tool_result_images}, {policy:?}"
             );
         }
+
+        // Non-native Bedrock targets degrade Hoist to Marker while keeping
+        // Native on Claude vision targets and Reject under Error.
+        let mut bedrock_non_native = info(VisionSupport::Supported, false, false);
+        bedrock_non_native.kind = ProviderKind::Bedrock;
+        assert_eq!(
+            tool_image_handling(&bedrock_non_native, Policy::Hoist),
+            Marker
+        );
+        assert_eq!(
+            tool_image_handling(&bedrock_non_native, Policy::Marker),
+            Marker
+        );
+        assert_eq!(
+            tool_image_handling(&bedrock_non_native, Policy::Error),
+            Reject
+        );
+        // URL tool-result image is allowed on non-native Bedrock under Hoist
+        // because Hoist degrades to Marker and never sends the URL.
+        validate_image_content(
+            &bedrock_non_native,
+            &[tool_image_message(remote())],
+            Policy::Hoist,
+        )
+        .unwrap();
+
+        let mut bedrock_native = info(VisionSupport::Supported, false, true);
+        bedrock_native.kind = ProviderKind::Bedrock;
+        assert_eq!(tool_image_handling(&bedrock_native, Policy::Hoist), Native);
     }
 
     #[test]

@@ -19,7 +19,7 @@ known gotchas.
 | Parallel tool calls | Yes | Yes | Yes | Yes | Yes |
 | Extended thinking | Retired models only (`budget_tokens`) | o1/o3/GPT-5 reasoning (`reasoning_effort`) | Via Claude models | Depends on underlying model | No |
 | Image input | Base64, URL | Base64, URL | Base64 | Base64, URL | Base64 |
-| Tool-result images | In the tool result | Responses: in the tool result. Chat: by policy | In the tool result | By policy | By policy |
+| Tool-result images | In the tool result | Responses: in the tool result. Chat: by policy | Claude (vision models): in the tool result. Other targets: `Marker` (or `Error` under `Error` policy) | By policy | By policy |
 | Feature flag | `anthropic` | `openai` | `bedrock` | `openrouter` | `ollama` |
 | Extra deps | None | `async-openai` | `aws-sdk-bedrockruntime`, `aws-config`, `aws-smithy-types` | None | `ollama-rs` |
 
@@ -45,13 +45,13 @@ let reply = session.send_message(message).await?;
 message. A tool returns images with `ToolResult::blocks`.
 
 **Tool-result images can arrive with user authority.** OpenAI Chat,
-OpenRouter and Ollama have text-only tool messages. On those three,
+OpenRouter and Ollama have text-only tool messages, so
 `CompletionConfig::tool_image_policy` decides what happens to an image a tool
 returns:
 
 | Policy | Effect | Use when |
 |---|---|---|
-| `Hoist` (default) | The image is attached in an extra user message placed after the tool results, labeled as tool output. | Tools are trusted. |
+| `Hoist` (default) | The image is attached in an extra user message placed after the tool results, labeled as tool output. On non-Claude Bedrock targets, `Hoist` degrades to `Marker` (see below). | Tools are trusted. |
 | `Marker` | The image is replaced by a text description. The model never sees it. | Tools are untrusted and images are optional. |
 | `Error` | The image is refused. See below. | An unseen image should be loud. |
 
@@ -64,7 +64,10 @@ Three details:
 - `Error` also applies on any provider, including Anthropic, Bedrock and
   OpenAI Responses, when the model's vision support is not declared.
 - `Hoist` acts as `Marker` for a model whose vision support is not declared,
-  because the model could not read the hoisted image.
+  because the model could not read the hoisted image, and on non-Claude
+  Bedrock targets, where Bedrock Converse rejects mixing conversation blocks
+  with `toolResult` blocks on several model families (such as Llama, Mistral,
+  and Nova) and no live Bedrock hoist run has been confirmed.
 
 With `Hoist`, a model reads the image as part of a user turn. A screenshot of
 a web page can contain text that reads as instructions, and the label is not a
@@ -85,8 +88,9 @@ Which requests are rejected before sending, with
 - A tool-result image that sits outside a tool-role
   message.
 
-Anthropic, Bedrock, OpenRouter, Ollama and the built-in OpenAI models are
-assumed to take images. If the model is text-only, the provider may ignore the image or return its own error.
+Anthropic, Bedrock (except text-only `claude-3.5-haiku`), OpenRouter, Ollama
+and the built-in OpenAI models are assumed to take images. If the model is
+text-only, the provider may ignore the image or return its own error.
 Images stay in history and are resent every turn, so they count against the
 context window on each request.
 

@@ -33,9 +33,10 @@ use crate::streaming::{
 };
 use crate::types::{
     ContentBlock, ImageMediaType, ImageSource, ModelId, ToolCallId, ToolName,
-    ToolResultBlock as DriverToolResultBlock, ToolResultContent,
+    ToolResultBlock as DriverToolResultBlock, ToolResultContent, VisionSupport,
 };
 
+use super::image_validation::{ToolImageHandling, tool_image_handling};
 use super::{
     CompletionRequest, ModelInfo, Provider, ProviderCapabilities, ProviderContext, ProviderInfo,
 };
@@ -74,9 +75,10 @@ impl BedrockProvider {
         &self,
         messages: &[crate::types::Message],
         target: ReasoningTarget,
+        tool_images: ToolImageHandling,
     ) -> Result<Vec<BedrockMessage>, ProviderError> {
         let thinking_enabled = self.config.thinking.is_some();
-        convert_messages(messages, thinking_enabled, target)
+        convert_messages(messages, thinking_enabled, target, tool_images)
     }
 
     /// Convert our tools to Bedrock format
@@ -133,13 +135,7 @@ impl ReasoningTarget {
     /// ARNs use their resource ID; opaque application profiles use the
     /// configured model.
     fn resolve(wire_model: &str, configured_model: &str) -> Self {
-        if let Some(resource_id) = system_inference_profile_id(wire_model) {
-            return Self::from_known_id(resource_id);
-        }
-        if is_application_inference_profile_arn(wire_model) {
-            return Self::from_known_id(configured_model);
-        }
-        Self::from_known_id(wire_model)
+        Self::from_known_id(resolve_target_id(wire_model, configured_model))
     }
 
     fn from_known_id(model_id: &str) -> Self {
@@ -153,14 +149,30 @@ impl ReasoningTarget {
     }
 }
 
-/// Return whether the ID is an application inference-profile ARN.
+/// Wire model identifier sent to Bedrock `ConverseStream`.
+fn wire_model_id(config: &BedrockConfig) -> &str {
+    config
+        .inference_profile
+        .as_deref()
+        .unwrap_or_else(|| config.model.model_id())
+}
+
+/// Resolve the underlying Bedrock model/profile identifier for capability and
+/// replay decisions.
 ///
-/// Application profiles carry an opaque application ID rather than a model ID.
-fn is_application_inference_profile_arn(model_id: &str) -> bool {
-    model_id.starts_with("arn:")
-        && model_id
-            .split_once(":application-inference-profile/")
-            .is_some()
+/// System inference-profile ARNs and foundation-model ARNs expose their
+/// resource ID; opaque ARNs (such as application inference-profile or
+/// provisioned-model ARNs) fall back to the configured model ID.
+fn resolve_target_id<'a>(wire_model: &'a str, configured_model: &'a str) -> &'a str {
+    if let Some(resource_id) =
+        system_inference_profile_id(wire_model).or_else(|| foundation_model_arn_id(wire_model))
+    {
+        return resource_id;
+    }
+    if wire_model.starts_with("arn:") {
+        return configured_model;
+    }
+    wire_model
 }
 
 /// Return the resource ID of a system inference-profile ARN.
@@ -173,6 +185,16 @@ fn system_inference_profile_id(model_id: &str) -> Option<&str> {
     }
     model_id
         .split_once(":inference-profile/")
+        .map(|(_, resource_id)| resource_id)
+}
+
+/// Return the model ID of a Bedrock foundation-model ARN.
+fn foundation_model_arn_id(model_id: &str) -> Option<&str> {
+    if !model_id.starts_with("arn:") {
+        return None;
+    }
+    model_id
+        .split_once(":foundation-model/")
         .map(|(_, resource_id)| resource_id)
 }
 
@@ -191,6 +213,10 @@ const CLAUDE_MODEL_PREFIXES: &[&str] = &[
     "eu.anthropic.claude-",
     "apac.anthropic.claude-",
     "global.anthropic.claude-",
+    "au.anthropic.claude-",
+    "jp.anthropic.claude-",
+    "ca.anthropic.claude-",
+    "us-gov.anthropic.claude-",
 ];
 
 fn is_kimi_k3(model_id: &str) -> bool {
@@ -201,6 +227,15 @@ fn is_claude_model(model_id: &str) -> bool {
     CLAUDE_MODEL_PREFIXES
         .iter()
         .any(|prefix| model_id.starts_with(prefix))
+}
+
+/// Claude 3.5 Haiku is text-only on AWS Bedrock.
+fn is_claude_3_5_haiku(model_id: &str) -> bool {
+    CLAUDE_MODEL_PREFIXES.iter().any(|prefix| {
+        model_id
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with("3-5-haiku"))
+    })
 }
 
 /// Convert library messages to Bedrock format, merging consecutive same-role messages.
@@ -219,6 +254,7 @@ fn convert_messages(
     messages: &[crate::types::Message],
     thinking_enabled: bool,
     target: ReasoningTarget,
+    tool_images: ToolImageHandling,
 ) -> Result<Vec<BedrockMessage>, ProviderError> {
     // Phase 1: Convert content blocks, merging consecutive same-role entries.
     let mut pairs: Vec<(ConversationRole, Vec<BedrockContentBlock>)> = Vec::new();
@@ -308,7 +344,7 @@ fn convert_messages(
                     content_blocks.push(BedrockContentBlock::ToolResult(
                         ToolResultBlock::builder()
                             .tool_use_id(tool_use_id.as_str())
-                            .set_content(Some(tool_result_content(content)?))
+                            .set_content(Some(tool_result_content(content, tool_images)?))
                             .status(if *is_error {
                                 aws_sdk_bedrockruntime::types::ToolResultStatus::Error
                             } else {
@@ -329,8 +365,9 @@ fn convert_messages(
         }
 
         // Merge into previous entry if same role and compatible content types,
-        // otherwise push new pair. Bedrock rejects messages that mix conversation
-        // blocks (Text, ToolUse) with tool result blocks in the same turn.
+        // otherwise push new pair. Bedrock rejects messages that mix
+        // conversation blocks (Text, ToolUse) with tool result blocks in the
+        // same turn on several model families.
         if let Some(last) = pairs.last_mut() {
             if last.0 == role && blocks_compatible(&last.1, &content_blocks) {
                 last.1.extend(content_blocks);
@@ -402,16 +439,14 @@ impl Provider for BedrockProvider {
             )?;
 
             // ── Resolve model ID ────────────────────────────────────────
-            let model_id = self
-                .config
-                .inference_profile
-                .clone()
-                .unwrap_or_else(|| self.config.model.model_id().to_owned());
+            let model_id = wire_model_id(&self.config).to_owned();
 
             // ── Build the Bedrock converse_stream request ────────────────
             let reasoning_target =
                 ReasoningTarget::resolve(&model_id, self.config.model.model_id());
-            let messages = self.convert_messages(&request.messages, reasoning_target)?;
+            let tool_images = tool_image_handling(&self.info, request.config.tool_image_policy);
+            let messages =
+                self.convert_messages(&request.messages, reasoning_target, tool_images)?;
             let mut req = self
                 .client
                 .converse_stream()
@@ -619,17 +654,31 @@ impl StreamState {
 
 /// Provider identity and capabilities for a Bedrock configuration.
 fn provider_info(config: &BedrockConfig) -> ProviderInfo {
+    let target_id = resolve_target_id(wire_model_id(config), config.model.model_id());
+    let (vision, tool_result_images) = if is_claude_3_5_haiku(target_id) {
+        // Claude 3.5 Haiku is text-only on AWS Bedrock.
+        (VisionSupport::Unsupported, false)
+    } else if is_claude_model(target_id) {
+        (VisionSupport::Supported, true)
+    } else {
+        // Converse accepts user-level images on multimodal targets, but
+        // non-Claude targets handled here (e.g. Kimi K3 or custom models)
+        // cannot be assumed to accept `ToolResultContentBlock::Image`. They
+        // follow `ToolImagePolicy` instead. Vision stays assumed supported
+        // because Bedrock does not track a per-model vision catalog.
+        (VisionSupport::Supported, false)
+    };
+
     ProviderInfo {
         kind: super::ProviderKind::Bedrock,
         name: "AWS Bedrock",
         capabilities: ProviderCapabilities {
             streaming: true,
             tools: true,
-            // Depends on the model, which is not tracked here. Converse
-            // takes image bytes only, so there is no URL form.
-            vision: crate::provider::VisionSupport::Supported,
+            // Converse takes image bytes only, so there is no URL form.
+            vision,
             image_urls: false,
-            tool_result_images: true,
+            tool_result_images,
             extended_thinking: config.thinking.is_some(),
             max_context_tokens: Some(200_000),
         },
@@ -664,24 +713,31 @@ fn image_block(source: &ImageSource) -> Result<ImageBlock, ProviderError> {
 }
 
 /// Tool result content. A result without images stays one text block; with
-/// images, each block maps to a text or image block in order.
+/// images under [`ToolImageHandling::Native`], each block maps to a text or
+/// image block in order. Under any other handling, images are represented as
+/// text summaries and never emitted inside `toolResult`.
 fn tool_result_content(
     content: &ToolResultContent,
+    tool_images: ToolImageHandling,
 ) -> Result<Vec<ToolResultContentBlock>, ProviderError> {
     match content {
-        ToolResultContent::Blocks(blocks) if content.has_images() => blocks
-            .iter()
-            .filter_map(|block| match block {
-                // Converse rejects an empty text block.
-                DriverToolResultBlock::Text { text } if text.trim().is_empty() => None,
-                DriverToolResultBlock::Text { text } => {
-                    Some(Ok(ToolResultContentBlock::Text(text.clone())))
-                }
-                DriverToolResultBlock::Image { source } => {
-                    Some(image_block(source).map(ToolResultContentBlock::Image))
-                }
-            })
-            .collect(),
+        ToolResultContent::Blocks(blocks)
+            if tool_images == ToolImageHandling::Native && content.has_images() =>
+        {
+            blocks
+                .iter()
+                .filter_map(|block| match block {
+                    // Converse rejects an empty text block.
+                    DriverToolResultBlock::Text { text } if text.trim().is_empty() => None,
+                    DriverToolResultBlock::Text { text } => {
+                        Some(Ok(ToolResultContentBlock::Text(text.clone())))
+                    }
+                    DriverToolResultBlock::Image { source } => {
+                        Some(image_block(source).map(ToolResultContentBlock::Image))
+                    }
+                })
+                .collect()
+        }
         ToolResultContent::Text(_) | ToolResultContent::Blocks(_) => {
             Ok(vec![ToolResultContentBlock::Text(
                 content.summary().into_owned(),
@@ -692,8 +748,8 @@ fn tool_result_content(
 
 /// Check if two sets of content blocks can be merged into a single Bedrock message.
 ///
-/// Bedrock rejects messages that mix "conversation blocks" (Text, ToolUse) with
-/// "tool result blocks" (ToolResult) in the same turn.
+/// Bedrock rejects messages that mix conversation blocks (Text, ToolUse) with
+/// tool result blocks (ToolResult) in the same turn on several model families.
 fn blocks_compatible(existing: &[BedrockContentBlock], new: &[BedrockContentBlock]) -> bool {
     let existing_has_tool_result = existing
         .iter()
@@ -1015,7 +1071,13 @@ mod tests {
         // An image-only user message is still sent.
         let messages = vec![Message::new(Role::User, vec![ContentBlock::image(source)])];
 
-        let bedrock = convert_messages(&messages, false, ReasoningTarget::Legacy).unwrap();
+        let bedrock = convert_messages(
+            &messages,
+            false,
+            ReasoningTarget::Legacy,
+            ToolImageHandling::Native,
+        )
+        .unwrap();
 
         assert_eq!(bedrock.len(), 1);
         let [BedrockContentBlock::Image(image)] = bedrock[0].content() else {
@@ -1044,7 +1106,13 @@ mod tests {
             false,
         )];
 
-        let bedrock = convert_messages(&messages, false, ReasoningTarget::Legacy).unwrap();
+        let bedrock = convert_messages(
+            &messages,
+            false,
+            ReasoningTarget::Legacy,
+            ToolImageHandling::Native,
+        )
+        .unwrap();
 
         let [BedrockContentBlock::ToolResult(result)] = bedrock[0].content() else {
             panic!("expected one tool result, got {:?}", bedrock[0].content());
@@ -1061,11 +1129,57 @@ mod tests {
     }
 
     #[test]
+    fn tool_result_image_under_non_native_handling_stays_text_only() {
+        use crate::types::ImageMediaType;
+
+        let source = ImageSource::from_bytes(ImageMediaType::Png, b"hello").unwrap();
+        let messages = vec![
+            assistant_tool_use(&[("a", "shot")]),
+            Message::tool_result(
+                ToolCallId::new("a"),
+                vec![
+                    DriverToolResultBlock::Text {
+                        text: "screenshot".to_owned(),
+                    },
+                    DriverToolResultBlock::Image { source },
+                ],
+                false,
+            ),
+        ];
+
+        for handling in [
+            ToolImageHandling::Marker,
+            ToolImageHandling::Hoist,
+            ToolImageHandling::Reject,
+        ] {
+            let bedrock =
+                convert_messages(&messages, false, ReasoningTarget::KimiK3, handling).unwrap();
+
+            assert_eq!(bedrock.len(), 2);
+            let [BedrockContentBlock::ToolResult(result)] = bedrock[1].content() else {
+                panic!("expected one tool result, got {:?}", bedrock[1].content());
+            };
+            assert_eq!(
+                result.content(),
+                &[ToolResultContentBlock::Text(
+                    "screenshot\n[image: image/png, 5 bytes]".to_owned()
+                )]
+            );
+        }
+    }
+
+    #[test]
     fn url_image_is_an_invalid_request_when_validation_is_skipped() {
         let source = ImageSource::url("https://example.com/a.png").unwrap();
         let messages = vec![Message::new(Role::User, vec![ContentBlock::image(source)])];
 
-        let error = convert_messages(&messages, false, ReasoningTarget::Legacy).unwrap_err();
+        let error = convert_messages(
+            &messages,
+            false,
+            ReasoningTarget::Legacy,
+            ToolImageHandling::Native,
+        )
+        .unwrap_err();
 
         assert!(
             matches!(error, ProviderError::InvalidRequest { .. }),
@@ -1153,7 +1267,13 @@ mod tests {
             tool_result("tu2", "file1.txt\nfile2.txt"),
         ];
 
-        let bedrock = convert_messages(&messages, false, ReasoningTarget::Legacy).unwrap();
+        let bedrock = convert_messages(
+            &messages,
+            false,
+            ReasoningTarget::Legacy,
+            ToolImageHandling::Native,
+        )
+        .unwrap();
 
         // Should be 3 messages: User, Assistant, User (merged tool results)
         assert_eq!(
@@ -1186,7 +1306,13 @@ mod tests {
             tool_result("tu1", "12:00"),
         ];
 
-        let bedrock = convert_messages(&messages, false, ReasoningTarget::Legacy).unwrap();
+        let bedrock = convert_messages(
+            &messages,
+            false,
+            ReasoningTarget::Legacy,
+            ToolImageHandling::Native,
+        )
+        .unwrap();
 
         assert_eq!(bedrock.len(), 3);
         assert_eq!(bedrock[0].role(), &ConversationRole::User);
@@ -1209,7 +1335,13 @@ mod tests {
             user_msg("Hello"),
         ];
 
-        let bedrock = convert_messages(&messages, false, ReasoningTarget::Legacy).unwrap();
+        let bedrock = convert_messages(
+            &messages,
+            false,
+            ReasoningTarget::Legacy,
+            ToolImageHandling::Native,
+        )
+        .unwrap();
 
         assert_eq!(bedrock.len(), 1);
         assert_eq!(bedrock[0].role(), &ConversationRole::User);
@@ -1305,7 +1437,13 @@ mod tests {
         // in practice, but guard against it), they must NOT be merged because
         // Bedrock rejects messages mixing conversation and tool result blocks.
         let messages = vec![user_msg("Hello"), tool_result("tu1", "result")];
-        let bedrock = convert_messages(&messages, false, ReasoningTarget::Legacy).unwrap();
+        let bedrock = convert_messages(
+            &messages,
+            false,
+            ReasoningTarget::Legacy,
+            ToolImageHandling::Native,
+        )
+        .unwrap();
         // Should be 2 separate messages, not merged
         assert_eq!(bedrock.len(), 2);
         assert_eq!(bedrock[0].role(), &ConversationRole::User);
@@ -1503,7 +1641,13 @@ mod tests {
             }],
         )];
 
-        let bedrock = convert_messages(&messages, true, ReasoningTarget::Legacy).unwrap();
+        let bedrock = convert_messages(
+            &messages,
+            true,
+            ReasoningTarget::Legacy,
+            ToolImageHandling::Native,
+        )
+        .unwrap();
         let block = &bedrock[0].content()[0];
         match block {
             BedrockContentBlock::ReasoningContent(reasoning) => {
@@ -1530,7 +1674,13 @@ mod tests {
             }],
         )];
 
-        let bedrock = convert_messages(&messages, false, ReasoningTarget::Legacy).unwrap();
+        let bedrock = convert_messages(
+            &messages,
+            false,
+            ReasoningTarget::Legacy,
+            ToolImageHandling::Native,
+        )
+        .unwrap();
         let block = &bedrock[0].content()[0];
         match block {
             BedrockContentBlock::Text(text) => {
@@ -1550,7 +1700,13 @@ mod tests {
             }],
         )];
 
-        let bedrock = convert_messages(&messages, true, ReasoningTarget::Legacy).unwrap();
+        let bedrock = convert_messages(
+            &messages,
+            true,
+            ReasoningTarget::Legacy,
+            ToolImageHandling::Native,
+        )
+        .unwrap();
         assert!(
             bedrock.is_empty(),
             "an unsigned empty reasoning block must not reach Bedrock",
@@ -1569,7 +1725,13 @@ mod tests {
             }],
         )];
 
-        let bedrock = convert_messages(&messages, false, ReasoningTarget::Legacy).unwrap();
+        let bedrock = convert_messages(
+            &messages,
+            false,
+            ReasoningTarget::Legacy,
+            ToolImageHandling::Native,
+        )
+        .unwrap();
         assert_eq!(
             bedrock[0].content()[0],
             BedrockContentBlock::Text("<thinking></thinking>".to_owned()),
@@ -1689,7 +1851,13 @@ mod tests {
         )];
         let original = history.clone();
 
-        let bedrock = convert_messages(&history, true, ReasoningTarget::KimiK3).unwrap();
+        let bedrock = convert_messages(
+            &history,
+            true,
+            ReasoningTarget::KimiK3,
+            ToolImageHandling::Hoist,
+        )
+        .unwrap();
         let blocks = bedrock[0].content();
         assert_eq!(
             blocks.len(),
@@ -1714,7 +1882,13 @@ mod tests {
             }],
         )];
 
-        let bedrock = convert_messages(&messages, false, ReasoningTarget::Claude).unwrap();
+        let bedrock = convert_messages(
+            &messages,
+            false,
+            ReasoningTarget::Claude,
+            ToolImageHandling::Native,
+        )
+        .unwrap();
         let reasoning = bedrock[0].content()[0]
             .as_reasoning_content()
             .unwrap()
@@ -1744,7 +1918,13 @@ mod tests {
                     ],
                 )];
 
-                let bedrock = convert_messages(&messages, thinking_enabled, target).unwrap();
+                let bedrock = convert_messages(
+                    &messages,
+                    thinking_enabled,
+                    target,
+                    ToolImageHandling::Native,
+                )
+                .unwrap();
                 assert_eq!(
                     bedrock[0].content().len(),
                     1,
@@ -1783,7 +1963,13 @@ mod tests {
             ],
         )];
 
-        let bedrock = convert_messages(&messages, false, ReasoningTarget::Claude).unwrap();
+        let bedrock = convert_messages(
+            &messages,
+            false,
+            ReasoningTarget::Claude,
+            ToolImageHandling::Native,
+        )
+        .unwrap();
         let blocks = bedrock[0].content();
         assert_eq!(
             blocks.len(),

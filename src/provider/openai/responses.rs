@@ -135,7 +135,7 @@ impl OpenAiProvider {
             .model(self.profile.model_id())
             .input(InputParam::Items(build_input_items(
                 request,
-                tool_image_handling(&self.info.capabilities, request.config.tool_image_policy),
+                tool_image_handling(&self.info, request.config.tool_image_policy),
             )))
             .max_output_tokens(request.config.max_tokens.get())
             // Stateless by design: the Session owns history, so the

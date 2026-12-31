@@ -28,9 +28,10 @@ loops whose MCP tools return images.
 ### What each provider accepts
 
 Checked against the pinned crates (`async-openai` 0.41.1, `ollama-rs` 0.3.5,
-`rmcp` 1.7.0, `aws-sdk-bedrockruntime` 1.135.0), the Anthropic Messages
-documentation and OpenRouter's published OpenAPI spec. None of it has been
-confirmed with a live request yet.
+`rmcp` 1.7.0, `aws-sdk-bedrockruntime` 1.135.0), the Anthropic Messages and
+AWS Bedrock Converse documentation, and OpenRouter's published OpenAPI spec.
+See **Live verification status** under Consequences for which paths have been
+exercised live.
 
 | Provider | User image | URL source | Image inside a tool result |
 |----------|-----------|------------|----------------------------|
@@ -38,7 +39,7 @@ confirmed with a live request yet.
 | OpenAI Responses | `InputContent::InputImage` (`image_url` holds a URL or data URL) | Yes | Yes, `FunctionCallOutput::Content(Vec<InputContent>)` |
 | OpenAI Chat Completions | `image_url` content part | Yes | **No**, tool message parts are text only |
 | OpenRouter | `image_url` content part | Yes | **Unverified.** The schema allows `image_url` parts in tool messages, but support depends on the upstream model |
-| Bedrock Converse | `ImageBlock` with raw bytes and a format (`png`, `jpeg`, `gif`, `webp`) | No (S3 locations only) | Yes, `ToolResultContentBlock::Image` |
+| Bedrock Converse | `ImageBlock` with raw bytes and a format (`png`, `jpeg`, `gif`, `webp`) | No (S3 locations only) | **Model-dependent.** SDK has `ToolResultContentBlock::Image`, but AWS documents support only for Anthropic Claude (excluding text-only Claude 3.5 Haiku) and Amazon Nova; other targets (e.g. Kimi K3, OpenAI, Mistral, Qwen) reject it with `ValidationException` |
 | Ollama | `images: [base64]` on the message | No | **Unverified.** The client type allows `images` on any message; documented examples use the user role only |
 
 MCP delivers images as `RawImageContent { data, mime_type }`, where `data` is
@@ -149,13 +150,27 @@ text block saying what was omitted. The tool call still succeeds and the model
 knows something is missing. Audio, embedded resources and resource links stay
 out of scope and keep their current behavior.
 
-### 4. Providers map natively where the wire format allows it
+### 4. Providers map natively where the wire format and target model allow it
 
 Each provider gains an explicit `ContentBlock::Image` arm. No provider drops
 an image silently, and a user message that contains only images is sent.
 
-- **Anthropic, OpenAI Responses, Bedrock:** native mapping for user messages
-  and tool results.
+- **Anthropic, OpenAI Responses:** native mapping for user messages and tool
+  results.
+- **Bedrock:** native mapping for user messages on vision-capable targets.
+  Because Converse's schema can represent `ToolResultContentBlock::Image` on
+  targets that reject it at runtime, native tool-result images are enabled
+  only for resolved vision-capable Claude targets (using the ARN /
+  `CLAUDE_MODEL_PREFIXES` resolver, excluding text-only `claude-3-5-haiku`).
+  Non-Claude Bedrock targets (such as Kimi K3 and custom models, including
+  Nova until explicitly tracked) report `tool_result_images: false` instead of
+  inferring native support from custom model names. Because Bedrock Converse
+  forbids consecutive `user` turns and rejects mixing conversation blocks with
+  `toolResult` blocks in the same `user` turn on several non-Claude families
+  (such as Llama, Mistral, and Nova), non-Claude Bedrock targets degrade
+  `ToolImagePolicy::Hoist` to `Marker` (and reject under `Error`) until a
+  Bedrock hoisting shape is confirmed live. `claude-3-5-haiku` reports
+  `VisionSupport::Unsupported`.
 - **OpenAI Chat, OpenRouter, Ollama:** native mapping for user messages; tool
   results follow the policy in section 5. OpenRouter and Ollama might accept
   images in tool messages for some models, but that cannot be assumed.
@@ -165,10 +180,12 @@ an image silently, and a user message that contains only images is sent.
 The library does not enforce provider size limits. An oversized image
 surfaces as the provider's own error.
 
-### 5. Tool-result images on text-only wire formats follow a caller-set policy
+### 5. Tool-result images on non-native formats and targets follow a caller-set policy
 
-For OpenAI Chat, OpenRouter and Ollama, the request carries a policy for tool
-results that contain images:
+For OpenAI Chat, OpenRouter, Ollama and non-Claude Bedrock targets, the
+request carries a policy (`ToolImagePolicy`, defined in `src/types/capabilities.rs`
+and re-exported from `provider` and the crate root) for tool results that
+contain images:
 
 - **Hoist (default).** Described below.
 - **Marker.** Each image is replaced with a text marker. The model never sees
@@ -184,11 +201,13 @@ results that contain images:
 Hoisting places tool output in the user role, where a model gives it more
 authority than a tool result. A screenshot of a web page can contain text that
 reads as instructions. The preamble below labels the images; it is not a
-security boundary. Hoist is the default as an accepted trade-off in favor of
-agent loops that work out of the box. Callers running untrusted tools should
-choose Marker or Error.
+security boundary. Hoist is kept as the default as an accepted trade-off in
+favor of agent loops that work out of the box across every provider, while
+keeping the policy explicit and consistent between direct
+`Provider::complete_stream` calls and `Session`. Callers running untrusted
+tools should choose `Marker` or `Error`.
 
-When hoisting:
+When hoisting (OpenAI Chat, OpenRouter and Ollama):
 
 1. The tool message carries the result's text, with a marker in place of each
    image saying it is attached in the next user message. The marker guarantees
@@ -204,25 +223,41 @@ When hoisting:
    tool-call turn. The helper reads every `ToolResult` block in the run,
    whether results arrive one per message or several in one message. The run
    ends at the next assistant or user message; a system message inside it
-   does not end it.
+   does not end it. A real user message also clears remembered tool names so
+   a later orphaned tool result cannot inherit an earlier turn's tool name.
 4. A tool result with no matching tool call, which a caller-built history can
    contain, is labeled by position alone.
 5. If a real user message follows the run, the synthetic message stays
    separate and precedes it.
 
+On non-Claude Bedrock targets, `Hoist` degrades to `Marker` (the tool result
+sends only its text summary, and URL tool-result images are accepted as
+markers without failing `image_urls: false`). Sibling-block hoisting into the
+tool-result `user` turn was considered and deferred: while Kimi K3 and GPT
+models on Bedrock accept it, Converse rejects mixing conversation blocks and
+tool-result blocks in the same turn on Llama, Mistral and Nova, and no live
+Bedrock run has been executed yet.
+
 The policy is applied only while building the request. Session history keeps
 the canonical tool result, so the same history replays natively on Anthropic,
-Bedrock or Responses. One helper in `src/provider/` implements it for all
-three providers. OpenAI Chat builds its message array in two places, the
+Claude on Bedrock, or Responses. One shared helper in
+`src/provider/tool_image_hoist.rs` implements hoisting for OpenAI Chat,
+OpenRouter and Ollama. OpenAI Chat builds its message array in two places, the
 typed path and the reasoning-replay path, and both go through that helper.
+For the same target, policy and caller-built history, a direct
+`Provider::complete_stream` call and a `Session` agree on validation and wire
+content.
 
 ### 6. History trimming keeps a tool turn together
 
-`max_history` currently removes messages one at a time, so it can drop an
+Previously `max_history` removed messages one at a time, so it could drop an
 assistant tool call and keep its results, or drop some results of a parallel
-run. That already produces malformed requests, and the hoist depends on runs
-being whole. Trimming changes to treat an assistant tool-call message and its
-results as one unit. This lands as its own fix before the image work.
+run. That produced malformed requests, and hoisting depends on runs being
+whole. Trimming treats an assistant tool-call message, its tool results, and
+any interleaved system messages before the next user or assistant turn as one
+unit. An open newest turn may exceed `max_history` and is trimmed as a unit
+once a later user or assistant turn closes it; any late orphaned tool results
+at a cut boundary are skipped when later messages exist.
 
 ### 7. One validator, run before a message is stored and before a request is sent
 
@@ -269,9 +304,10 @@ or undeclared:
   unaffected, so every existing configuration keeps working. Sending an image
   requires an explicit declaration. This follows the rule from ADR-0008 that
   custom capabilities are declared, never assumed.
-- Anthropic, Bedrock, OpenRouter and Ollama report supported. Their support
-  depends on the model, which the library does not track, so the check does
-  not protect them.
+- Anthropic, Bedrock (except text-only `claude-3-5-haiku`, which reports
+  `Unsupported`), OpenRouter and Ollama report supported. Beyond that known
+  exception, per-model vision support is not tracked for those providers, so
+  the check does not protect other text-only models there.
 
 When vision is unsupported or undeclared:
 
@@ -323,14 +359,31 @@ structured content; the two are computed separately.
 - Documents, PDF, audio and video.
 - Provider file-upload APIs (`file_id` sources) and Bedrock S3 locations.
 - The OpenAI image `detail` setting; requests use the provider default.
-- Per-model vision tracking for Anthropic, Bedrock, OpenRouter and Ollama.
+- Full per-model vision catalogs for Anthropic, Bedrock (beyond known
+  text-only `claude-3-5-haiku`), OpenRouter and Ollama.
 
 ---
 
 ## Consequences
 
-Nothing here has been exercised against a live provider. Claims about what
-works are what the design intends, pending the live tests under Verification.
+### Live verification status
+
+Partial live checks have been run through `src/bin/chat.rs`:
+
+- **Anthropic (direct):** verified base64 and URL user images and an MCP
+  tool-result image.
+- **OpenAI Chat Completions wire path (compatible endpoint only, not native
+  OpenAI):** verified against Anthropic's OpenAI-compatible endpoint with a
+  custom model (user image, undeclared-vision rejection, and tool-result
+  images under `hoist`, `marker` and `error`). This does **not** constitute a
+  native OpenAI run.
+- **Ollama:** verified base64 user image and URL rejection before sending
+  (`gemma3`), and tool-result images under `hoist`, `marker` and `error`
+  (`mistral-small3.2`).
+- **Not yet live-tested:** native OpenAI (both Chat Completions and Responses
+  surfaces), OpenRouter, and Bedrock (both Claude native and non-Claude
+  `Marker` fallback). Claims for those paths rest on unit and offline wire
+  tests until live runs complete.
 
 ### Easier
 
@@ -370,9 +423,18 @@ works are what the design intends, pending the live tests under Verification.
     than the limit, that turn is kept whole and the history exceeds the
     limit until the turn ends.
 - **Hoisted tool output arrives with user-role authority.** This is the
-  default on three providers. The preamble is labeling only. Callers must
-  know to change the policy for untrusted tools, so `docs/PROVIDERS.md` has to
-  say so prominently.
+  default on OpenAI Chat, OpenRouter and Ollama. The preamble is labeling
+  only. Callers must know to change the policy for untrusted tools, so
+  `docs/PROVIDERS.md` has to say so prominently.
+- **Non-Claude Bedrock targets cannot see tool-result images yet.** To avoid
+  inferring new capabilities from custom model names (such as Amazon Nova)
+  and to avoid Converse's `"Conversation blocks and tool result blocks cannot
+  be provided in the same turn"` rejection on Llama/Mistral/Nova without a
+  live Bedrock check, non-Claude Bedrock targets degrade `Hoist` to `Marker`
+  (and reject under `Error`). A model sees a redacted text description rather
+  than the image, while keeping agent loops usable and avoiding a poisoned
+  session. Sibling-block hoisting can be enabled later for live-verified
+  Bedrock model families.
 - **Custom vision models need one more declaration.** A working vision model
   on an unlisted host is rejected for image requests until the caller
   declares it.
@@ -384,8 +446,8 @@ works are what the design intends, pending the live tests under Verification.
   every later turn until the caller clears or edits history. Only failures
   the library detects itself are caught before storage.
 - **Request shape diverges from history on three providers.** A wire trace for
-  OpenAI Chat, OpenRouter or Ollama shows a user message the caller never
-  added.
+  OpenAI Chat, OpenRouter or Ollama shows a synthetic user message the caller
+  never added.
 - **Hoisting is a convention, not a provider guarantee.** The label text is
   the only thing tying an image to its tool call, and a backend may reject a
   user message directly after tool messages.
@@ -418,10 +480,11 @@ works are what the design intends, pending the live tests under Verification.
 
 - Unit tests on each provider's request builder: user image, image-only user
   message, tool-result image and URL source.
-- Policy tests for the three text-only providers: hoist, marker and error;
-  parallel tool calls; several results in one message; a result with no
-  matching tool call; a real user message after the run; both OpenAI Chat
-  build paths.
+- Policy tests for non-native providers and targets (OpenAI Chat, OpenRouter,
+  Ollama, and non-Claude Bedrock targets): hoist, marker and error; parallel
+  tool calls; several results in one message; a result with no matching tool
+  call; a real user message after the run; both OpenAI Chat build paths; and
+  Bedrock `Hoist`-to-`Marker` degradation without mixing turn blocks.
 - A test that session history is unchanged after a hoisted request.
 - Trimming tests: a tool turn is never split, before or between results.
 - Validator tests through the session and through a direct

@@ -359,7 +359,7 @@ impl OpenAiProvider {
     fn outbound_messages<'a>(&self, request: &'a CompletionRequest) -> Cow<'a, [Message]> {
         tool_images_for_text_only_tools(
             &request.messages,
-            tool_image_handling(&self.info.capabilities, request.config.tool_image_policy),
+            tool_image_handling(&self.info, request.config.tool_image_policy),
             CallIdLabels::Include,
         )
     }

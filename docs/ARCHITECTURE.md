@@ -22,6 +22,19 @@ Applications own orchestration and tool-execution policy. Keep those choices
 separate from transport behavior. Prefer shared behavior that lets callers
 remove provider workarounds over abstractions used by only one application.
 
+Suppose a user sends a correction between two results from the same tool
+round. The application can log the correction immediately. For providers
+that require adjacent replies, both results must precede the correction
+in the next request. Calling `Session::add_message` while `AgentLoop` runs
+can split that pair. Queuing input does not interrupt a running tool.
+
+The application must enforce any required human approval before a tool
+performs a side effect. Setting `ToolAnnotations::requires_confirmation`
+alone does not block execution.
+
+`Session::messages()` returns conversation history. After a crash, a missing
+result cannot tell the application whether a tool ran or is safe to retry.
+
 Place new shared identity and capability vocabulary below provider
 implementations, so configuration can use it without importing implementation
 details. Preserve public import paths when moving existing types.

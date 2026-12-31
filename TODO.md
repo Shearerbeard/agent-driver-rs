@@ -148,6 +148,13 @@ echo "What is 2+2? Think about it first." | PROVIDER=anthropic cargo run --featu
 
 ---
 
+## Unscheduled proposals
+
+- [Structured output for a single completion](docs/adr/0010-structured-output.md)
+  ([#8](https://github.com/Shearerbeard/agent-driver-rs/issues/8)).
+  [Application responsibilities](docs/ARCHITECTURE.md#provider-boundaries)
+  include mid-run steering and tool approval.
+
 ## Independent / Parallel Work
 
 These can run alongside any wave:

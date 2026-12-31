@@ -279,6 +279,8 @@ fn convert_messages(
                 // OpenAI Responses replay token: no Bedrock wire
                 // equivalent, dropped rather than guessed at.
                 ContentBlock::EncryptedReasoning { .. } => continue,
+                // OpenRouter structured details have no Bedrock wire form.
+                ContentBlock::OpenRouterReasoningDetails { .. } => continue,
                 ContentBlock::ToolUse { id, name, input } => {
                     content_blocks.push(BedrockContentBlock::ToolUse(
                         ToolUseBlock::builder()

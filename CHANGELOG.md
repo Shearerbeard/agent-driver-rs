@@ -17,6 +17,11 @@ commit history.
   reasoning-plus-answer content flattening. Programmatic `OpenAiConfig`
   literals need the new `chat_reasoning_replay` field; serde input without it
   defaults to `none`.
+- Added native OpenRouter `reasoning_details` capture and assistant-history
+  replay. Streamed detail objects are appended unchanged in wire order across
+  frames, including unknown fields, and replayed unchanged on the next
+  request. Plaintext `reasoning`/`reasoning_content` behavior is unchanged;
+  other providers ignore the foreign block.
 
 ## [0.2.1] - 2026-12-02
 

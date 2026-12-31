@@ -379,6 +379,7 @@ impl CollectedResponse {
                 | ContentBlock::RedactedThinking { .. }
                 | ContentBlock::OpaqueReasoning { .. }
                 | ContentBlock::EncryptedReasoning { .. }
+                | ContentBlock::OpenRouterReasoningDetails { .. }
                 | ContentBlock::ToolUse { .. }
                 | ContentBlock::ToolResult { .. } => None,
             })
@@ -399,6 +400,7 @@ impl CollectedResponse {
                 | ContentBlock::RedactedThinking { .. }
                 | ContentBlock::OpaqueReasoning { .. }
                 | ContentBlock::EncryptedReasoning { .. }
+                | ContentBlock::OpenRouterReasoningDetails { .. }
                 | ContentBlock::ToolUse { .. }
                 | ContentBlock::ToolResult { .. } => None,
             })
@@ -419,6 +421,7 @@ impl CollectedResponse {
                 | ContentBlock::RedactedThinking { .. }
                 | ContentBlock::OpaqueReasoning { .. }
                 | ContentBlock::EncryptedReasoning { .. }
+                | ContentBlock::OpenRouterReasoningDetails { .. }
                 | ContentBlock::ToolResult { .. } => None,
             })
             .collect()
@@ -464,6 +467,7 @@ impl CollectedResponse {
                 | ContentBlock::RedactedThinking { .. }
                 | ContentBlock::OpaqueReasoning { .. }
                 | ContentBlock::EncryptedReasoning { .. }
+                | ContentBlock::OpenRouterReasoningDetails { .. }
                 | ContentBlock::ToolUse { .. }
                 | ContentBlock::ToolResult { .. } => new_content.push(block),
             }

@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use serde_json::json;
+use serde_json::{Value as JsonValue, json};
 
 use crate::error::StreamError;
 use crate::streaming::{ContentBlockType, StreamDelta, StreamEvent};
@@ -18,12 +18,14 @@ pub(crate) struct OrderedRuns {
     runs: Vec<Run>,
     current_text: Option<usize>,
     current_thinking: Option<usize>,
+    details_run: Option<usize>,
     tool_runs: HashMap<usize, usize>,
 }
 
 struct Run {
     kind: RunKind,
     text: String,
+    details: Vec<JsonValue>,
     tool_id: Option<String>,
     tool_name: Option<ToolName>,
     tool_arguments: String,
@@ -37,15 +39,16 @@ struct Run {
 enum RunKind {
     Text,
     Thinking,
+    Details,
     Tool,
 }
 
 impl RunKind {
-    const fn block_type(self) -> ContentBlockType {
+    const fn live_block_type(self) -> Option<ContentBlockType> {
         match self {
-            Self::Text => ContentBlockType::Text,
-            Self::Thinking => ContentBlockType::Thinking,
-            Self::Tool => ContentBlockType::ToolUse,
+            Self::Text => Some(ContentBlockType::Text),
+            Self::Thinking => Some(ContentBlockType::Thinking),
+            Self::Details | Self::Tool => None,
         }
     }
 }
@@ -55,6 +58,7 @@ impl Run {
         Self {
             kind,
             text: String::new(),
+            details: Vec::new(),
             tool_id: None,
             tool_name: None,
             tool_arguments: String::new(),
@@ -82,6 +86,15 @@ impl Run {
                 } else {
                     Some(ContentBlock::Thinking {
                         text: self.text.clone(),
+                    })
+                }
+            }
+            RunKind::Details => {
+                if self.details.is_empty() {
+                    None
+                } else {
+                    Some(ContentBlock::OpenRouterReasoningDetails {
+                        details: self.details.clone(),
                     })
                 }
             }
@@ -148,6 +161,27 @@ impl OrderedRuns {
         })));
     }
 
+    /// Append each `reasoning_details` frame's objects unchanged to one
+    /// ordered block.
+    pub(crate) fn push_details(
+        &mut self,
+        details: &[JsonValue],
+        events: &mut Vec<Result<StreamEvent, StreamError>>,
+    ) {
+        if details.is_empty() {
+            return;
+        }
+        let run_index = match self.details_run {
+            Some(index) => index,
+            None => {
+                let index = self.push_run(RunKind::Details, events);
+                self.details_run = Some(index);
+                index
+            }
+        };
+        self.runs[run_index].details.extend_from_slice(details);
+    }
+
     /// A live start is emitted only once both id and name are known, so the
     /// matching `ContentBlockStart` and `ToolUseStart` stay adjacent.
     pub(crate) fn push_tool_delta(
@@ -200,8 +234,7 @@ impl OrderedRuns {
     ) -> usize {
         let index = self.runs.len();
         self.runs.push(Run::new(kind));
-        if !matches!(kind, RunKind::Tool) {
-            let block_type = kind.block_type();
+        if let Some(block_type) = kind.live_block_type() {
             self.runs[index].live_started = true;
             events.push(Ok(StreamEvent::ContentBlockStart { index, block_type }));
         }

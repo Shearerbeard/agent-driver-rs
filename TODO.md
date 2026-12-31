@@ -24,7 +24,7 @@
 - [ ] **Bedrock thinking support** — `additionalModelRequestFields.thinking` for Claude models. Handle `ContentBlockDelta::ReasoningContent` in streaming (both `.text` and `.signature` members).
 - [ ] **Anthropic adaptive mode + effort + display** — current config only covers deprecated manual mode. Add `ThinkingConfig { type: adaptive, display, output_config.effort }`.
 - [ ] **OpenAI `ReasoningConfig` wiring** — dead code exists but is never sent in requests. Wire `reasoning_effort` to Chat Completions API.
-- [ ] **OpenRouter reasoning pass-through** — parse `reasoning` and `reasoning_details` from responses. Pass `reasoning_details` back in multi-turn.
+- [x] **OpenRouter reasoning pass-through** — parse `reasoning` and `reasoning_details` from responses. Pass `reasoning_details` back in multi-turn.
 - [ ] **Ollama streaming verification** — confirm thinking tokens arrive incrementally (two-phase: thinking then content), not all at once.
 - [ ] **Budget validation** — `budget_tokens < max_tokens` checked at request-build time.
 - [ ] **`ThinkingSupport` capability enum** — replace `extended_thinking: bool` with provider-specific variants (`BudgetTokens`, `ReasoningEffort`, `Toggle`).

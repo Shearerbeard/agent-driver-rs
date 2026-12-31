@@ -169,6 +169,7 @@ fn extract_text(content: &[ContentBlock]) -> String {
             ContentBlock::RedactedThinking { .. }
             | ContentBlock::OpaqueReasoning { .. }
             | ContentBlock::EncryptedReasoning { .. }
+            | ContentBlock::OpenRouterReasoningDetails { .. }
             | ContentBlock::ToolUse { .. }
             | ContentBlock::ToolResult { .. } => {}
         }

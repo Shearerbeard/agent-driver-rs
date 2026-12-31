@@ -185,6 +185,8 @@ impl AnthropicProvider {
                 ContentBlock::EncryptedReasoning { .. } => None,
                 // Opaque Bedrock bytes have no Anthropic wire form.
                 ContentBlock::OpaqueReasoning { .. } => None,
+                // OpenRouter structured details have no Anthropic wire form.
+                ContentBlock::OpenRouterReasoningDetails { .. } => None,
                 ContentBlock::ToolResult {
                     tool_use_id,
                     content,

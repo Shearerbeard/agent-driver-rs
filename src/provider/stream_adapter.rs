@@ -133,14 +133,18 @@ where
                             Some(Err(EventSourceError::InvalidStatusCode(status, response))) => {
                                 s.ended = true;
                                 // The body says why the request was refused.
-                                let body = tokio::select! {
+                                let (body, classification) = tokio::select! {
                                     biased;
                                     _ = s.cancellation.cancelled() => return None,
-                                    body = read_error_body(response) => body,
+                                    res = read_error_response(response) => res,
                                 };
                                 let err = StreamError::ConnectionLost {
                                     kind: StreamErrorKind::ConnectionDropped,
-                                    message: status_error_message(status, &body),
+                                    message: status_error_message_with_classification(
+                                        status,
+                                        &body,
+                                        classification,
+                                    ),
                                 };
                                 s.pending.push_back(Err(err));
                             }
@@ -169,31 +173,190 @@ where
 /// Longest error body kept in a status error message, in characters.
 const MAX_ERROR_BODY_CHARS: usize = 2000;
 
-/// Most bytes read from an error response body. Enough for
-/// [`MAX_ERROR_BODY_CHARS`] characters of any script.
-const MAX_ERROR_BODY_BYTES: usize = MAX_ERROR_BODY_CHARS * 4;
+/// Most bytes read from an error response body. Large enough to read past an
+/// echoed small or medium inline image so trailing error codes survive
+/// redaction before [`MAX_ERROR_BODY_CHARS`] truncation, while keeping memory
+/// tightly bounded.
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+/// Maximum bytes scanned from an error response body to detect context-overflow
+/// or content-policy markers that appear after a large echoed image payload.
+/// Bytes beyond [`MAX_ERROR_BODY_BYTES`] are scanned in streaming chunks and
+/// discarded immediately so memory stays bounded.
+const MAX_ERROR_SCAN_BYTES: usize = 512 * 1024;
 
 /// Longest wait for an error response body.
 const ERROR_BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Read the start of an error response body: at most
-/// [`MAX_ERROR_BODY_BYTES`], for at most [`ERROR_BODY_TIMEOUT`]. A read error
-/// or the timeout ends the read and keeps what has arrived.
-async fn read_error_body(mut response: reqwest::Response) -> String {
+/// Error classifications observed in the raw HTTP error body before redaction
+/// or truncation.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ErrorClassification {
+    context_overflow: bool,
+    content_policy: bool,
+}
+
+/// Explicit, unambiguous context-overflow phrases safe to scan across a raw or
+/// truncated error body without false-positiving on unrelated words (`exceed`
+/// and `context` appearing far apart in an echoed prompt).
+fn has_explicit_context_overflow_marker(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("context_length_exceeded")
+        || lower.contains("prompt is too long")
+        || lower.contains("too many tokens")
+        || lower.contains("maximum context length")
+        || lower.contains("input is too long")
+}
+
+/// Explicit content-policy violation codes safe to scan across a raw or
+/// truncated error body without matching generic prose in an echoed prompt.
+fn has_explicit_content_policy_marker(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("content_policy_violation") || lower.contains("content management policy")
+}
+
+/// Whether `status` can plausibly represent a context-window overflow or
+/// content-policy refusal (so a 429 rate-limit or 5xx error with an echoed
+/// prompt cannot receive a synthetic overflow/policy marker).
+fn status_allows_synthetic_classification(status: reqwest::StatusCode) -> bool {
+    matches!(
+        status,
+        reqwest::StatusCode::BAD_REQUEST
+            | reqwest::StatusCode::PAYLOAD_TOO_LARGE
+            | reqwest::StatusCode::UNPROCESSABLE_ENTITY
+    )
+}
+
+/// Inspect a JSON error value (excluding sibling echoed request/prompt fields)
+/// for context-overflow or content-policy classifications.
+fn classify_json_error_value(value: &serde_json::Value) -> ErrorClassification {
+    let mut out = ErrorClassification::default();
+    match value {
+        serde_json::Value::String(s) => {
+            if has_explicit_context_overflow_marker(s) || crate::error::is_context_window_message(s)
+            {
+                out.context_overflow = true;
+            }
+            if has_explicit_content_policy_marker(s) {
+                out.content_policy = true;
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                // Skip echoed request/input payloads so prompt text cannot trigger
+                // synthetic overflow or policy markers.
+                if matches!(k.as_str(), "request" | "messages" | "input" | "prompt") {
+                    continue;
+                }
+                let child = classify_json_error_value(v);
+                out.context_overflow |= child.context_overflow;
+                out.content_policy |= child.content_policy;
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                let child = classify_json_error_value(item);
+                out.context_overflow |= child.context_overflow;
+                out.content_policy |= child.content_policy;
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+    out
+}
+
+/// Extract overflow/policy classifications from the raw body before redaction.
+/// When the body parses as JSON, all non-echoed fields (skipping `request`,
+/// `messages`, `input`, and `prompt`) are inspected; otherwise only explicit
+/// unambiguous markers match.
+fn classify_raw_error_body(body: &str) -> ErrorClassification {
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(body) {
+        return classify_json_error_value(&json);
+    }
+    ErrorClassification {
+        context_overflow: has_explicit_context_overflow_marker(body),
+        content_policy: has_explicit_content_policy_marker(body),
+    }
+}
+
+/// Incremental chunk scanner that detects explicit context-overflow and
+/// content-policy markers across HTTP chunk boundaries using a fixed 64-byte
+/// overlap window.
+#[derive(Default)]
+struct ErrorClassificationScanner {
+    classification: ErrorClassification,
+    tail: Vec<u8>,
+}
+
+impl ErrorClassificationScanner {
+    const OVERLAP_BYTES: usize = 64;
+
+    fn scan_chunk(&mut self, chunk: &[u8]) {
+        if chunk.is_empty() || self.is_complete() {
+            return;
+        }
+        let mut window = Vec::with_capacity(self.tail.len() + chunk.len());
+        window.extend_from_slice(&self.tail);
+        window.extend_from_slice(chunk);
+
+        let text = String::from_utf8_lossy(&window);
+        if has_explicit_context_overflow_marker(&text) {
+            self.classification.context_overflow = true;
+        }
+        if has_explicit_content_policy_marker(&text) {
+            self.classification.content_policy = true;
+        }
+
+        let keep_from = window.len().saturating_sub(Self::OVERLAP_BYTES);
+        self.tail.clear();
+        self.tail.extend_from_slice(&window[keep_from..]);
+    }
+
+    fn is_complete(&self) -> bool {
+        self.classification.context_overflow && self.classification.content_policy
+    }
+}
+
+/// Read up to [`MAX_ERROR_BODY_BYTES`] of an error response body while scanning
+/// up to [`MAX_ERROR_SCAN_BYTES`] for overflow and policy classifications.
+async fn read_error_response(mut response: reqwest::Response) -> (String, ErrorClassification) {
     let mut bytes = Vec::new();
+    let mut scanner = ErrorClassificationScanner::default();
+    let mut total_read = 0usize;
     let read = async {
-        while bytes.len() < MAX_ERROR_BODY_BYTES {
+        while total_read < MAX_ERROR_SCAN_BYTES {
+            if bytes.len() >= MAX_ERROR_BODY_BYTES && scanner.is_complete() {
+                break;
+            }
             match response.chunk().await {
                 Ok(Some(chunk)) => {
-                    let room = MAX_ERROR_BODY_BYTES - bytes.len();
-                    bytes.extend(chunk.iter().take(room));
+                    let scan_room = MAX_ERROR_SCAN_BYTES - total_read;
+                    let slice = &chunk[..chunk.len().min(scan_room)];
+                    scanner.scan_chunk(slice);
+                    total_read += slice.len();
+
+                    if bytes.len() < MAX_ERROR_BODY_BYTES {
+                        let body_room = MAX_ERROR_BODY_BYTES - bytes.len();
+                        bytes.extend_from_slice(&slice[..slice.len().min(body_room)]);
+                    }
                 }
                 Ok(None) | Err(_) => break,
             }
         }
     };
     let _timed_out = tokio::time::timeout(ERROR_BODY_TIMEOUT, read).await;
-    String::from_utf8_lossy(&bytes).into_owned()
+    // Only surface the raw chunk scanner's classification when the response
+    // outgrew `MAX_ERROR_BODY_BYTES`. Bodies that fit in `bytes` are classified
+    // by `classify_raw_error_body` with full JSON awareness (skipping echoed
+    // prompt/request fields). Oversized bodies (> 64 KiB) cannot be parsed
+    // whole, so we accept the narrower tradeoff of explicit-phrase scanning on
+    // the truncated tail.
+    let classification = if total_read > bytes.len() {
+        scanner.classification
+    } else {
+        ErrorClassification::default()
+    };
+    (String::from_utf8_lossy(&bytes).into_owned(), classification)
 }
 
 /// Cut every `http` or `https` URL in `text` down to its scheme and host,
@@ -206,17 +369,48 @@ async fn read_error_body(mut response: reqwest::Response) -> String {
 ///
 /// The text is usually JSON, so a URL may be written with `\/` for `/` and
 /// `\u0026` for `&`. A backslash therefore does not end a URL; only
-/// whitespace, a quote or an angle bracket does. That can swallow a little
-/// text after the URL, which is the safe direction.
+/// whitespace, a quote, an angle bracket, or a backtick does. That can swallow
+/// text touching the URL, which is the safe direction against leaks; recognized
+/// overflow and policy classifications are preserved separately before redaction.
 fn redact_error_body(text: &str) -> String {
     let lowercase = text.to_ascii_lowercase();
     let mentions_inline_image = lowercase.contains("base64")
         || lowercase.contains("image/")
         || lowercase.contains("image\\/")
-        || lowercase.contains("image\\\\/");
+        || lowercase.contains("image\\\\/")
+        || lowercase.contains("image\\u002f");
     let after_urls = redact_urls(text);
     let after_data = redact_base64_data_fields(&after_urls, mentions_inline_image);
     redact_long_base64_runs(&after_data)
+}
+
+/// If `bytes[i..]` starts with a JSON escape encoding a standard base64
+/// character (`\/`, `\\/`, `\u002b`/`\u002f`/`\u003d`, or double-escaped
+/// `\\u...`), return `(byte_len, is_padding)`.
+fn match_escaped_base64_char(bytes: &[u8], i: usize) -> Option<(usize, bool)> {
+    if bytes.get(i) != Some(&b'\\') {
+        return None;
+    }
+    if bytes.get(i + 1) == Some(&b'/') {
+        return Some((2, false));
+    }
+    if bytes.get(i + 1) == Some(&b'\\') && bytes.get(i + 2) == Some(&b'/') {
+        return Some((3, false));
+    }
+    let (hex_start, total_len) = if bytes.get(i + 1) == Some(&b'u') {
+        (i + 2, 6)
+    } else if bytes.get(i + 1) == Some(&b'\\') && bytes.get(i + 2) == Some(&b'u') {
+        (i + 3, 7)
+    } else {
+        return None;
+    };
+    let hex = bytes.get(hex_start..hex_start + 4)?;
+    let hex_str = std::str::from_utf8(hex).ok()?;
+    match u16::from_str_radix(hex_str, 16).ok()? {
+        0x002b | 0x002f => Some((total_len, false)),
+        0x003d => Some((total_len, true)),
+        _ => None,
+    }
 }
 
 fn redact_urls(text: &str) -> String {
@@ -228,9 +422,12 @@ fn redact_urls(text: &str) -> String {
         "http:\\/\\/",
         "https:\\\\/\\\\/",
         "http:\\\\/\\\\/",
+        "https:\\u002f\\u002f",
+        "http:\\u002f\\u002f",
         "data:image/",
         "data:image\\/",
         "data:image\\\\/",
+        "data:image\\u002f",
     ];
     // ASCII lowercasing keeps byte offsets, so the two strings split alike.
     let lowercase = text.to_ascii_lowercase();
@@ -260,7 +457,11 @@ fn redact_urls(text: &str) -> String {
         if lowercase_from_url.starts_with("data:") {
             redacted.push_str("[redacted image data]");
         } else {
-            let normalized = found.replace("\\\\/", "/").replace("\\/", "/");
+            let normalized = found
+                .replace("\\\\/", "/")
+                .replace("\\/", "/")
+                .replace("\\u002f", "/")
+                .replace("\\u002F", "/");
             let host = url::Url::parse(&normalized).ok().and_then(|url| {
                 url.host_str()
                     .map(|host| format!("{}://{host}", url.scheme()))
@@ -279,12 +480,14 @@ fn redact_urls(text: &str) -> String {
     redacted
 }
 
-/// Return whether `value` looks like an inline RFC 4648 base64 payload.
+/// Return whether `value` looks like an inline RFC 4648 base64 payload even
+/// without nearby image markers (either `=`-padded length >= 8 or length >= 24).
 ///
-/// Uses the strict standard base64 alphabet (no `_` or `-`, so error codes
-/// like `context_length_exceeded` never match), allows JSON-escaped solidi
-/// (`\/` and `\\/`) and a trailing `\` or `\\` from an 8 KB read truncation,
-/// and requires either `=` padding (length >= 8) or length >= 24.
+/// Uses the strict standard base64 alphabet (no `_` or `-`, so snake_case error
+/// codes like `context_length_exceeded` never match), allows JSON-escaped
+/// `+`/`/`/`=` (`\/`, `\\/`, `\u002b`, `\u002f`, `\u003d`, and double-escaped
+/// `\\u...`), JSON line-wrapping (`\n`, `\r`), and a trailing `\` or `\\` from
+/// read truncation.
 fn looks_like_base64_payload(value: &str) -> bool {
     if value.is_empty() {
         return false;
@@ -292,18 +495,31 @@ fn looks_like_base64_payload(value: &str) -> bool {
     let bytes = value.as_bytes();
     let mut i = 0;
     let mut decoded_chars = 0usize;
+    let mut ended_with_padding = false;
     while i < bytes.len() {
+        if let Some((esc_len, is_padding)) = match_escaped_base64_char(bytes, i) {
+            decoded_chars += 1;
+            ended_with_padding = is_padding;
+            i += esc_len;
+            continue;
+        }
         match bytes[i] {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' | b'=' => {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' => {
                 decoded_chars += 1;
+                ended_with_padding = false;
                 i += 1;
             }
-            b'\\' if bytes.get(i + 1) == Some(&b'/') => {
+            b'=' => {
                 decoded_chars += 1;
-                i += 2;
+                ended_with_padding = true;
+                i += 1;
             }
-            b'\\' if bytes.get(i + 1) == Some(&b'\\') && bytes.get(i + 2) == Some(&b'/') => {
-                decoded_chars += 1;
+            // JSON-escaped line breaks (`\n`, `\r`, `\\n`, `\\r`) in wrapped base64.
+            b'\\' if matches!(bytes.get(i + 1), Some(b'n' | b'r')) => i += 2,
+            b'\\'
+                if bytes.get(i + 1) == Some(&b'\\')
+                    && matches!(bytes.get(i + 2), Some(b'n' | b'r')) =>
+            {
                 i += 3;
             }
             // Truncation right inside a `\/` or `\\/` escape at end of input.
@@ -312,7 +528,7 @@ fn looks_like_base64_payload(value: &str) -> bool {
             _ => return false,
         }
     }
-    (value.ends_with('=') && decoded_chars >= 8) || decoded_chars >= 24
+    (ended_with_padding && decoded_chars >= 8) || decoded_chars >= 24
 }
 
 /// Redact key-independent runs of 64+ standard base64 characters (catching
@@ -338,6 +554,12 @@ fn redact_long_base64_runs(text: &str) -> String {
         let mut has_symbol = false;
 
         while i < bytes.len() {
+            if let Some((esc_len, _)) = match_escaped_base64_char(bytes, i) {
+                has_symbol = true;
+                count += 1;
+                i += esc_len;
+                continue;
+            }
             match bytes[i] {
                 b'A'..=b'Z' => {
                     has_upper = true;
@@ -358,16 +580,6 @@ fn redact_long_base64_runs(text: &str) -> String {
                     has_symbol = true;
                     count += 1;
                     i += 1;
-                }
-                b'\\' if bytes.get(i + 1) == Some(&b'/') => {
-                    has_symbol = true;
-                    count += 1;
-                    i += 2;
-                }
-                b'\\' if bytes.get(i + 1) == Some(&b'\\') && bytes.get(i + 2) == Some(&b'/') => {
-                    has_symbol = true;
-                    count += 1;
-                    i += 3;
                 }
                 b'\\' if i + 1 == bytes.len() => i += 1,
                 b'\\' if bytes.get(i + 1) == Some(&b'\\') && i + 2 == bytes.len() => i += 2,
@@ -507,15 +719,26 @@ fn redact_base64_data_fields(text: &str, mentions_inline_image: bool) -> String 
         ) else {
             break;
         };
-        let redact_for_image_context =
-            mentions_inline_image && !value.is_empty() && !value.chars().any(char::is_whitespace);
-        if redact_for_image_context || looks_like_base64_payload(value) {
+        let is_recognized_diagnostic = crate::error::is_context_window_message(value)
+            || crate::error::is_content_policy_message(value);
+        let is_nested_structured = value.contains('{') || value.contains('"');
+        let redact_for_image_context = mentions_inline_image
+            && !value.is_empty()
+            && !value.chars().any(char::is_whitespace)
+            && !is_recognized_diagnostic
+            && !is_nested_structured;
+        let redact_as_base64 = !is_recognized_diagnostic && looks_like_base64_payload(value);
+        if redact_for_image_context || redact_as_base64 {
             out.push_str("[redacted image data]");
+            rest = after_value;
+            lowercase_rest = lower_after_value;
         } else {
-            out.push_str(value);
+            // Continue scanning inside the unredacted value so nested escaped
+            // `\"data\"` image payloads inside a JSON diagnostic string are
+            // still redacted without wiping out the surrounding diagnostics.
+            rest = value_start;
+            lowercase_rest = lower_value_start;
         }
-        rest = after_value;
-        lowercase_rest = lower_after_value;
     }
 
     out.push_str(rest);
@@ -524,19 +747,44 @@ fn redact_base64_data_fields(text: &str, mentions_inline_image: bool) -> String 
 
 /// Message for a non-success HTTP status, with the response body appended
 /// when there is one. URLs in the body are cut down to their host and inline
-/// image data is redacted. The wording before the body is
+/// image data is redacted. Recognized context-overflow and content-policy
+/// classifications from the raw body are preserved even if redaction or
+/// truncation removed the matching phrase. The wording before the body is
 /// `reqwest_eventsource`'s.
+fn status_error_message_with_classification(
+    status: reqwest::StatusCode,
+    body: &str,
+    extra: ErrorClassification,
+) -> String {
+    let raw = classify_raw_error_body(body);
+    let allow_synthetic = status_allows_synthetic_classification(status);
+    let raw_overflow = allow_synthetic && (extra.context_overflow || raw.context_overflow);
+    let raw_policy = allow_synthetic && (extra.content_policy || raw.content_policy);
+
+    let redacted = redact_error_body(body.trim());
+    let redacted = redacted.as_str();
+    let mut message = if redacted.is_empty() {
+        format!("Invalid status code: {status}")
+    } else {
+        let mut kept: String = redacted.chars().take(MAX_ERROR_BODY_CHARS).collect();
+        if kept.len() < redacted.len() {
+            kept.push_str("...");
+        }
+        format!("Invalid status code: {status}: {kept}")
+    };
+
+    if raw_overflow && !crate::error::is_context_window_message(&message) {
+        message.push_str(" [context_length_exceeded]");
+    }
+    if raw_policy && !crate::error::is_content_policy_message(&message) {
+        message.push_str(" [content_policy_violation]");
+    }
+    message
+}
+
+#[cfg(test)]
 fn status_error_message(status: reqwest::StatusCode, body: &str) -> String {
-    let body = redact_error_body(body.trim());
-    let body = body.as_str();
-    if body.is_empty() {
-        return format!("Invalid status code: {status}");
-    }
-    let mut kept: String = body.chars().take(MAX_ERROR_BODY_CHARS).collect();
-    if kept.len() < body.len() {
-        kept.push_str("...");
-    }
-    format!("Invalid status code: {status}: {kept}")
+    status_error_message_with_classification(status, body, ErrorClassification::default())
 }
 
 /// Create a cancellation-aware buffered stream from a `futures::Stream`.
@@ -875,13 +1123,354 @@ mod error_body_tests {
         assert_eq!(redact_urls("https://"), "[redacted url]");
     }
 
+    #[test]
+    fn redacting_inline_images_preserves_context_overflow_codes() {
+        let sentinel = "U0VOU0lORUw=";
+        let secret = "SignedCredSecret99";
+
+        // `"data": "context_length_exceeded"` alongside an echoed native base64 image
+        // or data:image URL must keep the overflow code while redacting the image.
+        for (label, body) in [
+            (
+                "data_field_overflow_with_native_base64",
+                format!(
+                    r#"{{"error":{{"data":"context_length_exceeded","source":{{"type":"base64","media_type":"image/png","data":"{sentinel}"}}}}}}"#
+                ),
+            ),
+            (
+                "data_field_overflow_with_data_url",
+                format!(
+                    r#"{{"error":{{"data":"context_length_exceeded","image":"data:image/png;base64,{sentinel}"}}}}"#
+                ),
+            ),
+            (
+                "data_url_followed_by_comma_overflow",
+                format!(
+                    r#"{{"error":{{"message":"bad image data:image/png;base64,{sentinel},context_length_exceeded"}}}}"#
+                ),
+            ),
+            (
+                "data_url_followed_by_json_newline_overflow",
+                format!(
+                    r#"{{"error":{{"message":"bad image data:image/png;base64,{sentinel}\ncontext_length_exceeded"}}}}"#
+                ),
+            ),
+            (
+                "data_url_in_parens_before_overflow",
+                format!(
+                    r#"{{"error":{{"message":"rejected(data:image/png;base64,{sentinel}):context_length_exceeded"}}}}"#
+                ),
+            ),
+            (
+                "nested_escaped_json_in_data_field",
+                format!(
+                    r#"{{"error":{{"data":"{{\"code\":\"context_length_exceeded\",\"source\":{{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"{sentinel}\"}}}}"}}}}"#
+                ),
+            ),
+        ] {
+            let msg = status_error_message(reqwest::StatusCode::BAD_REQUEST, &body);
+            assert!(
+                !msg.contains(sentinel),
+                "{label}: image sentinel leaked into {msg}"
+            );
+            assert!(
+                msg.contains("[redacted image data]"),
+                "{label}: expected image redaction marker in {msg}"
+            );
+            assert!(
+                crate::error::is_context_window_message(&msg),
+                "{label}: context-overflow code was hidden by redaction: {msg}"
+            );
+        }
+
+        // HTTP URLs followed by JSON-escaped newlines or touching overflow codes
+        // must preserve the overflow classification while still dropping credentials.
+        for (label, body) in [
+            (
+                "https_followed_by_json_newline",
+                format!(
+                    r#"{{"error":{{"message":"bad https://user:pw@img.example.com/a.png?sig={secret}\ncontext_length_exceeded"}}}}"#
+                ),
+            ),
+            (
+                "https_in_data_json_with_image_marker",
+                format!(
+                    r#"{{"media_type":"image/png","data":"{{\"code\":\"context_length_exceeded\",\"url\":\"https://user:pw@img.example.com/a.png?sig={secret}\"}}"}}"#
+                ),
+            ),
+            (
+                "https_touching_comma_overflow",
+                format!(
+                    r#"{{"error":{{"message":"https://user:pw@img.example.com/a.png?sig={secret},context_length_exceeded"}}}}"#
+                ),
+            ),
+            (
+                "https_in_parens_touching_overflow",
+                format!(
+                    r#"{{"error":{{"message":"(https://user:pw@img.example.com/a.png?sig={secret}):context_length_exceeded"}}}}"#
+                ),
+            ),
+        ] {
+            let msg = status_error_message(reqwest::StatusCode::BAD_REQUEST, &body);
+            assert!(
+                !msg.contains(secret) && !msg.contains("user:pw"),
+                "{label}: URL credential leaked into {msg}"
+            );
+            assert!(
+                msg.contains("https://img.example.com/[redacted]"),
+                "{label}: expected host-only redaction in {msg}"
+            );
+            assert!(
+                crate::error::is_context_window_message(&msg),
+                "{label}: context-overflow code was hidden by URL redaction: {msg}"
+            );
+        }
+
+        // CamelCase overflow codes in `"data"` and overflow codes past the 2000-char
+        // display cap must still classify as context overflow.
+        for (label, body) in [
+            (
+                "camel_case_data_without_image",
+                r#"{"error":{"data":"ContextWindowExceededError"}}"#.to_owned(),
+            ),
+            (
+                "camel_case_data_with_image",
+                format!(
+                    r#"{{"error":{{"data":"ContextLengthExceeded","image":"data:image/png;base64,{sentinel}"}}}}"#
+                ),
+            ),
+            (
+                "overflow_past_char_limit",
+                format!(
+                    r#"{{"error":{{"detail":"{}","code":"context_length_exceeded"}}}}"#,
+                    "detail ".repeat(400)
+                ),
+            ),
+            (
+                "malformed_data_url_header_before_colon_overflow",
+                r#"{"error":{"message":"data:image/png:context_length_exceeded"}}"#.to_owned(),
+            ),
+        ] {
+            let msg = status_error_message(reqwest::StatusCode::BAD_REQUEST, &body);
+            assert!(
+                !msg.contains(sentinel),
+                "{label}: image sentinel leaked into {msg}"
+            );
+            assert!(
+                crate::error::is_context_window_message(&msg),
+                "{label}: context-overflow classification lost: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn bracketed_urls_and_json_escaped_base64_do_not_leak() {
+        let secret = "SignedCredSecret99";
+
+        // Brackets and braces inside HTTP URLs (IPv6 hosts, array query params,
+        // userinfo) must not terminate redaction early and leak secrets.
+        for (label, body, expected_host) in [
+            (
+                "query_brackets",
+                format!(r#"{{"url":"https://img.example.com/a.png?size[]=10&sig={secret}"}}"#),
+                "https://img.example.com/[redacted]",
+            ),
+            (
+                "ipv6_host",
+                format!(r#"{{"url":"http://[::1]:8080/a.png?sig={secret}"}}"#),
+                "http://[::1]/[redacted]",
+            ),
+            (
+                "brace_in_userinfo",
+                format!(r#"{{"url":"https://user:p}}w@img.example.com/a.png?sig={secret}"}}"#),
+                "https://img.example.com/[redacted]",
+            ),
+            (
+                "backslash_in_query",
+                format!(r#"{{"url":"https://img.example.com/a.png?x=a\\b&sig={secret}"}}"#),
+                "https://img.example.com/[redacted]",
+            ),
+            (
+                "escaped_quote_in_query",
+                format!(r#"{{"url":"https://img.example.com/a.png?n=it\u0027s&sig={secret}"}}"#),
+                "https://img.example.com/[redacted]",
+            ),
+            (
+                "unicode_escaped_slashes_in_scheme",
+                format!(r#"{{"url":"https:\u002f\u002fimg.example.com\u002fa.png?sig={secret}"}}"#),
+                "https://img.example.com/[redacted]",
+            ),
+        ] {
+            let msg = status_error_message(reqwest::StatusCode::BAD_REQUEST, &body);
+            assert!(
+                !msg.contains(secret) && !msg.contains("p}w") && !msg.contains("size[]"),
+                "{label}: URL secret leaked into {msg}"
+            );
+            assert!(
+                msg.contains(expected_host),
+                "{label}: expected {expected_host} in {msg}"
+            );
+        }
+
+        // JSON-escaped base64 (`\u003d`, `\u002B`), URL-safe base64, line-wrapped
+        // base64, and complex data URL headers must not leak image bytes.
+        for (label, body, leak_check) in [
+            (
+                "gson_escaped_padding_in_data",
+                r#"{"source":{"type":"base64","media_type":"image/png","data":"U0VOU0lORUw\u003d"}}"#,
+                "U0VOU0lORUw",
+            ),
+            (
+                "gson_escaped_padding_field_only",
+                r#"{"error":{"data":"U0VOU0lORUw\u003d"}}"#,
+                "U0VOU0lORUw",
+            ),
+            (
+                "stj_escaped_plus_in_data",
+                r#"{"error":{"data":"U0VOU0lO\u002BRUw="}}"#,
+                "U0VOU0lO",
+            ),
+            (
+                "urlsafe_base64_in_image_context",
+                r#"{"source":{"type":"base64","media_type":"image/png","data":"abc-def_U0VOU0lORUw="}}"#,
+                "U0VOU0lORUw",
+            ),
+            (
+                "line_wrapped_base64_in_data",
+                r#"{"error":{"data":"U0VOU0lO\nRUxBQUFB="}}"#,
+                "U0VOU0lO",
+            ),
+            (
+                "data_url_escaped_plus_in_svg_header",
+                r#"{"url":"data:image/svg\u002Bxml;base64,U0VOU0lORUw="}"#,
+                "U0VOU0lORUw",
+            ),
+            (
+                "data_url_percent_param_in_header",
+                r#"{"url":"data:image/png;name=a%20b.png;base64,U0VOU0lORUw="}"#,
+                "U0VOU0lORUw",
+            ),
+            (
+                "data_url_escaped_padding_in_payload",
+                r#"{"url":"data:image/png;base64,U0VOU0lORUw\u003d"}"#,
+                "U0VOU0lORUw",
+            ),
+            (
+                "data_url_line_wrapped_payload",
+                r#"{"url":"data:image/png;base64,U0VOU0lO\nRUxBQUFB="}"#,
+                "RUxBQUFB",
+            ),
+            (
+                "data_url_parens_in_header_param",
+                r#"{"url":"data:image/png;name=a(1).png;base64,U0VOU0lORUw="}"#,
+                "U0VOU0lORUw",
+            ),
+        ] {
+            let msg = status_error_message(reqwest::StatusCode::BAD_REQUEST, body);
+            assert!(
+                !msg.contains(leak_check),
+                "{label}: image payload leaked into {msg}"
+            );
+            assert!(
+                msg.contains("[redacted image data]"),
+                "{label}: expected redaction marker in {msg}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn large_echoed_image_before_overflow_code_still_preserves_overflow() {
+        // Test both under MAX_ERROR_BODY_BYTES (12 KB) and well past it (120 KB)
+        // so both direct redaction and streaming overflow classification are verified.
+        for (label, pad_len) in [("12kb", 12_000usize), ("120kb", 120_000usize)] {
+            let payload = format!("U0VOU0lORUw{}", "A".repeat(pad_len));
+            let body = format!(
+                r#"{{"request":{{"source":{{"type":"base64","media_type":"image/png","data":"{payload}"}}}},"error":{{"type":"invalid_request_error","code":"context_length_exceeded","message":"Bad request"}}}}"#
+            );
+            let url =
+                test_support::serve_response("400 Bad Request", "application/json", body).await;
+            let response = reqwest::get(url).await.unwrap();
+
+            let (raw, classification) = read_error_response(response).await;
+            let msg = status_error_message_with_classification(
+                reqwest::StatusCode::BAD_REQUEST,
+                &raw,
+                classification,
+            );
+            assert!(!msg.contains("U0VOU0lORUw"), "{label}: {msg}");
+            assert!(msg.contains("[redacted image data]"), "{label}: {msg}");
+            assert!(
+                crate::error::is_context_window_message(&msg),
+                "{label}: trailing overflow code must survive large echoed image: {msg}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unrelated_exceed_and_context_words_do_not_trigger_false_overflow() {
+        // 429 rate-limit error with "context" in echoed request text must never
+        // receive a synthetic context-overflow marker.
+        let rate_limit = r#"{"error":{"message":"rate limit exceeded"},"request":{"prompt":"summarize this context"}}"#;
+        let msg = status_error_message(reqwest::StatusCode::TOO_MANY_REQUESTS, rate_limit);
+        assert!(
+            !msg.contains("[context_length_exceeded]"),
+            "429 must not get a synthetic overflow marker: {msg}"
+        );
+
+        // 400 validation error whose echoed request mentions "context" far from
+        // an unrelated "exceeded" in another field must not trigger overflow.
+        let pad = "a".repeat(120_000);
+        let non_overflow = format!(
+            r#"{{"error":{{"message":"quota exceeded"}},"request":{{"detail":"{pad}","prompt":"check context"}}}}"#
+        );
+        let url =
+            test_support::serve_response("400 Bad Request", "application/json", non_overflow).await;
+        let response = reqwest::get(url).await.unwrap();
+        let (raw, classification) = read_error_response(response).await;
+        let msg = status_error_message_with_classification(
+            reqwest::StatusCode::BAD_REQUEST,
+            &raw,
+            classification,
+        );
+        assert!(
+            !crate::error::is_context_window_message(&msg),
+            "unrelated exceed + context across 120 KB must not classify as overflow: {msg}"
+        );
+        // Valid JSON 400/422 error under 64 KiB whose echoed prompt mentions an
+        // explicit overflow phrase past the 2000-char cutoff must not receive a
+        // synthetic overflow marker (echoed request/input fields are ignored).
+        let echoed_prompt = format!(
+            r#"{{"error":{{"message":"invalid tool schema"}},"request":{{"messages":[{{"content":"{} why do I get 'prompt is too long'?"}}]}}}}"#,
+            "detail ".repeat(400)
+        );
+        let url = test_support::serve_response(
+            "422 Unprocessable Entity",
+            "application/json",
+            echoed_prompt,
+        )
+        .await;
+        let response = reqwest::get(url).await.unwrap();
+        let (raw, classification) = read_error_response(response).await;
+        let msg = status_error_message_with_classification(
+            reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+            &raw,
+            classification,
+        );
+        assert!(
+            !crate::error::is_context_window_message(&msg),
+            "explicit phrase in echoed request field must not trigger overflow: {msg}"
+        );
+    }
+
     #[tokio::test]
     async fn a_large_error_body_is_read_only_up_to_the_cap() {
-        let body = "x".repeat(MAX_ERROR_BODY_BYTES * 20);
+        let body = "x".repeat(MAX_ERROR_SCAN_BYTES * 4);
         let url = test_support::serve_response("502 Bad Gateway", "text/plain", body).await;
         let response = reqwest::get(url).await.unwrap();
 
-        assert_eq!(read_error_body(response).await.len(), MAX_ERROR_BODY_BYTES);
+        let (kept, classification) = read_error_response(response).await;
+        assert_eq!(kept.len(), MAX_ERROR_BODY_BYTES);
+        assert_eq!(classification, ErrorClassification::default());
     }
 }
 

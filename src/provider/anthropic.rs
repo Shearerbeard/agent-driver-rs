@@ -1056,6 +1056,7 @@ mod tests {
 
         let sentinel = "U0VOU0lORUw=";
         let secret = "SignedCredSecret99";
+        let large_b64 = format!("{sentinel}{}", "A".repeat(120_000));
 
         for (label, body) in [
             (
@@ -1068,6 +1069,24 @@ mod tests {
                 "escaped_data_url",
                 format!(
                     r#"{{"type":"error","error":{{"type":"invalid_request_error","message":"prompt is too long: data:image\/png;base64,{sentinel} and https:\/\/img.example.com\/a.png?sig={secret}"}}}}"#
+                ),
+            ),
+            (
+                "overflow_code_in_data_field_with_image",
+                format!(
+                    r#"{{"type":"error","error":{{"type":"invalid_request_error","data":"context_length_exceeded","message":"Bad request for https://user:pw@img.example.com/a.png?sig={secret}","source":{{"type":"base64","media_type":"image/png","data":"{sentinel}"}}}}}}"#
+                ),
+            ),
+            (
+                "overflow_code_adjacent_to_data_url",
+                format!(
+                    r#"{{"type":"error","error":{{"type":"invalid_request_error","message":"data:image/png;base64,{sentinel},context_length_exceeded (https://user:pw@img.example.com/a.png?sig={secret})"}}}}"#
+                ),
+            ),
+            (
+                "large_echoed_image_before_overflow_code",
+                format!(
+                    r#"{{"request":{{"source":{{"type":"base64","media_type":"image/png","data":"{large_b64}"}}}},"error":{{"type":"invalid_request_error","code":"context_length_exceeded","message":"Bad request for https://user:pw@img.example.com/a.png?sig={secret}"}}}}"#
                 ),
             ),
         ] {

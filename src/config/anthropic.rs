@@ -99,37 +99,11 @@ impl AnthropicConfig {
             }
         }
 
-        if let Some(temperature) = self.temperature {
-            self.model
-                .validate_temperature(temperature, self.thinking.is_some())?;
-        }
-
-        if let Some(thinking) = &self.thinking {
-            // A custom model is the caller's claim; a known one is checked.
-            if matches!(self.model, AnthropicModel::WellKnown(_)) && !self.model.supports_thinking()
-            {
-                return Err(ConfigError::InvalidValue {
-                    field: "thinking".to_owned(),
-                    reason: format!(
-                        "{} does not accept a thinking token budget; unset ANTHROPIC_THINKING_BUDGET or choose a model that does",
-                        self.model.as_str()
-                    ),
-                });
-            }
-            if thinking.budget_tokens() < ThinkingConfig::MIN_BUDGET {
-                return Err(ConfigError::InvalidValue {
-                    field: "thinking.budget_tokens".to_owned(),
-                    reason: format!("must be >= {}", ThinkingConfig::MIN_BUDGET),
-                });
-            }
-            if thinking.budget_tokens() >= self.max_tokens.get() {
-                return Err(ConfigError::InvalidValue {
-                    field: "thinking.budget_tokens".to_owned(),
-                    reason: "must be < max_tokens".into(),
-                });
-            }
-        }
-        Ok(())
+        self.model.validate_request_options(
+            self.max_tokens,
+            self.temperature,
+            self.thinking.as_ref(),
+        )
     }
 }
 
@@ -268,6 +242,54 @@ impl AnthropicModel {
                     "Anthropic rejects temperature={value} when extended thinking is enabled; omit temperature or use 1.0"
                 ),
             });
+        }
+        Ok(())
+    }
+
+    /// Validate an extended thinking budget for this model and token limit.
+    pub fn validate_thinking(
+        &self,
+        thinking: &ThinkingConfig,
+        max_tokens: MaxTokens,
+    ) -> Result<(), ConfigError> {
+        // A custom model is the caller's claim; a known one is checked.
+        if matches!(self, Self::WellKnown(_)) && !self.supports_thinking() {
+            return Err(ConfigError::InvalidValue {
+                field: "thinking".to_owned(),
+                reason: format!(
+                    "{} does not accept a thinking token budget; unset ANTHROPIC_THINKING_BUDGET, use a provider without thinking configured, or choose a model that does",
+                    self.as_str()
+                ),
+            });
+        }
+        if thinking.budget_tokens() < ThinkingConfig::MIN_BUDGET {
+            return Err(ConfigError::InvalidValue {
+                field: "thinking.budget_tokens".to_owned(),
+                reason: format!("must be >= {}", ThinkingConfig::MIN_BUDGET),
+            });
+        }
+        if thinking.budget_tokens() >= max_tokens.get() {
+            return Err(ConfigError::InvalidValue {
+                field: "thinking.budget_tokens".to_owned(),
+                reason: "must be < max_tokens".into(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Validate request-level options (temperature and extended thinking)
+    /// against this model and token limit.
+    pub fn validate_request_options(
+        &self,
+        max_tokens: MaxTokens,
+        temperature: Option<Temperature>,
+        thinking: Option<&ThinkingConfig>,
+    ) -> Result<(), ConfigError> {
+        if let Some(temperature) = temperature {
+            self.validate_temperature(temperature, thinking.is_some())?;
+        }
+        if let Some(thinking) = thinking {
+            self.validate_thinking(thinking, max_tokens)?;
         }
         Ok(())
     }

@@ -311,15 +311,17 @@ impl Provider for AnthropicProvider {
                 &request.messages,
                 request.config.tool_image_policy,
             )?;
-            if let Some(temperature) = request.config.temperature {
-                let Ok(request_model) = request.model.as_str().parse::<AnthropicModel>();
-                request_model
-                    .validate_temperature(temperature, self.config.thinking.is_some())
-                    .map_err(|e| ProviderError::InvalidRequest {
-                        provider: super::ProviderKind::Anthropic,
-                        message: e.to_string(),
-                    })?;
-            }
+            let Ok(request_model) = request.model.as_str().parse::<AnthropicModel>();
+            request_model
+                .validate_request_options(
+                    request.config.max_tokens,
+                    request.config.temperature,
+                    self.config.thinking.as_ref(),
+                )
+                .map_err(|e| ProviderError::InvalidRequest {
+                    provider: super::ProviderKind::Anthropic,
+                    message: e.to_string(),
+                })?;
             let body = self.build_request_body(&request);
             let headers = self.build_headers()?;
 
@@ -1165,6 +1167,112 @@ mod tests {
         );
         let body = provider.build_request_body(&default_req);
         assert!(body.get("temperature").is_none());
+    }
+
+    #[tokio::test]
+    async fn complete_stream_rejects_configured_thinking_budget_on_incompatible_request() {
+        use crate::types::{CorrelationId, MaxTokens, Message};
+        use tokio_util::sync::CancellationToken;
+        use tokio_util::task::TaskTracker;
+
+        // Valid config: Claude 4 model with an explicit thinking budget.
+        let config: AnthropicConfig = serde_json::from_value(serde_json::json!({
+            "api_key": "offline-test-key",
+            "model": "claude-sonnet-4-5-20250929",
+            "max_tokens": 4096,
+            "thinking": { "budget_tokens": 1024 }
+        }))
+        .unwrap();
+        // Port 9 (discard) is never contacted: validation rejects before transport.
+        let provider = AnthropicProvider::new(config)
+            .unwrap()
+            .with_endpoint("http://127.0.0.1:9");
+
+        let make_ctx = || {
+            ProviderContext::new(
+                CorrelationId::generate(),
+                CancellationToken::new(),
+                TaskTracker::new(),
+            )
+        };
+
+        // Per-request model override to Sonnet 5.5 must be rejected before sending
+        // the provider's thinking budget.
+        let sonnet_5_5_req = CompletionRequest::new(
+            ModelId::new("claude-sonnet-5-5").unwrap(),
+            vec![Message::user("hi")],
+        );
+        let err = provider
+            .complete_stream(sonnet_5_5_req, make_ctx())
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(err, ProviderError::InvalidRequest { .. }),
+            "expected InvalidRequest before transport, got {err:?}"
+        );
+        assert!(err.to_string().contains("claude-sonnet-5-5"), "{err}");
+        assert!(err.to_string().contains("thinking"), "{err}");
+
+        // Per-request max_tokens override <= thinking.budget_tokens must also be
+        // rejected before transport even on the Claude 4 model.
+        let mut small_max_tokens_req = CompletionRequest::new(
+            ModelId::new("claude-sonnet-4-5-20250929").unwrap(),
+            vec![Message::user("hi")],
+        );
+        small_max_tokens_req.config.max_tokens = MaxTokens::new(1024).unwrap();
+        let err = provider
+            .complete_stream(small_max_tokens_req, make_ctx())
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(err, ProviderError::InvalidRequest { .. }),
+            "expected InvalidRequest before transport, got {err:?}"
+        );
+        assert!(err.to_string().contains("max_tokens"), "{err}");
+
+        // Valid Claude 4 request with max_tokens > budget_tokens still succeeds.
+        let sse = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-4-5-20250929\",\"stop_reason\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let endpoint =
+            crate::provider::stream_adapter::test_support::serve_sse(sse.to_owned()).await;
+        let ok_provider = AnthropicProvider::new(
+            serde_json::from_value(serde_json::json!({
+                "api_key": "offline-test-key",
+                "model": "claude-sonnet-4-5-20250929",
+                "max_tokens": 4096,
+                "thinking": { "budget_tokens": 1024 }
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+        .with_endpoint(endpoint);
+        let mut valid_req = CompletionRequest::new(
+            ModelId::new("claude-sonnet-4-5-20250929").unwrap(),
+            vec![Message::user("hi")],
+        );
+        valid_req.config.max_tokens = MaxTokens::new(4096).unwrap();
+        let response = ok_provider
+            .complete_stream(valid_req, make_ctx())
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(response.text(), "ok");
     }
 }
 

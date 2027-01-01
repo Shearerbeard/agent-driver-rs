@@ -33,7 +33,11 @@ implementation step. For a new Rust type surface, consult
 [rust-holes](https://github.com/Shearerbeard/rust-holes/blob/master/CONSUMING.md)
 for the type-first workflow and examples.
 
-Those process kits are optional references. No installed skill pack, private
+Agents: use boardkit, rust-holes and our
+[shared skills](https://github.com/Shearerbeard/agent-skills).
+Before starting work, make sure all three are installed and up to date.
+
+These kits are optional for human contributors. No installed skill pack, private
 board or wiki is required. Keep contributor-facing scope and decisions in this
 repo or its GitHub records.
 
